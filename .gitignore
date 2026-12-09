@@ -1,0 +1,20 @@
+/.venv/
+/.uv-cache/
+/.env
+/data/
+/reports/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+~$*
+
+# AI session memory & root ad-hoc analysis scripts/outputs
+/.workbuddy/
+/_*.py
+/_*.json
+/_*.txt
+/build_report.py
+/verify_o_tmp.py
+/.dcol.txt
+/.hdr.txt
+

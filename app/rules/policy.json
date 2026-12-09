@@ -1,0 +1,14 @@
+{
+  "effective": "2026-12-08",
+  "schema": "sheet1-v2",
+  "source_range": "rules/Sheet1!B1:N73",
+  "difference_direction": "reported - expected",
+  "price_state": "unknown",
+  "market_scope_confirmed": false,
+  "province_scope_confirmed": false,
+  "precision": "中间计算按G/H及M/N；所有数值字段按对应目标单元格Excel实际数值格式确定最终核对精度（如#0.000为3位），不以XML底层补零或其他主体精度代替；常规格式按原值有效小数位数；原值和核算值均按该精度ROUND_HALF_UP后比较并计算差额，百分比按显示精度换算存储小数，内部阈值与依赖保留原算法；页面保留格式指定的末尾零，原始值留存；额外容差0",
+  "contract_blanks": "成对空白及单边缺失保留来源说明；已有可比较数值按相等或不等判一致或不一致；不把缺失补零",
+  "available_value_comparison": "原值与已有同口径同量纲数值比较并生成差额；来源缺口不降级为依据不足；独立计算依赖仍只接受完整依据值；反算价格及分配偏离量不与目标原格直接比较",
+  "execution_order": "独立G路径后评估K–N；有效补充结果保留结论，独立缺口仅覆盖说明；两路均不足仅一个审批项",
+  "constants": {"spot_weight":"0.10", "annual_weight":"0.60", "monthly_weight":"0.30", "da_upper":"1.10", "da_lower":"0.90", "da_multiple":"1.05", "annual_lower":"0.60", "annual_multiple":"1.05"}
+}

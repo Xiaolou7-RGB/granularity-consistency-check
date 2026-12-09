@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>结算结果智能核对</title>
+  <link rel="stylesheet" href="/static/workbench.css?v={{ asset_versions['workbench.css'] }}">
+  <script defer src="/static/app.js?v={{ asset_versions['app.js'] }}"></script>
+  <script defer src="/static/approvals.js?v={{ asset_versions['approvals.js'] }}"></script>
+</head>
+<body>
+<main>
+  <nav class="breadcrumb" aria-label="当前位置">新一代电力交易平台 <span>/</span> 智能结算</nav>
+  <header class="masthead">
+    <div><h1>结算结果智能核对</h1><p>依据规则表校对颗粒度报表，逐项追溯差异。</p></div>
+    <label class="month">结算月份 <input type="month" id="month" name="month" form="upload" required></label>
+  </header>
+  <nav class="steps" aria-label="核对步骤">
+    <button id="prepareStep" aria-current="step"><b>1</b>准备规则与数据</button>
+    <button id="resultsStep" disabled><b>2</b>核对与审批</button>
+  </nav>
+  <div id="error" role="alert" hidden></div>
+  <div id="preparePage">
+    <section class="panel">
+      <div class="section-head"><h2>规则与数据</h2><span id="ruleCount" class="tag">内置规则</span></div>
+      <div class="rule-banner">
+        <div><strong>{{ rule_file }} · {{ rule_sheet }}</strong><p id="ruleMeta">正在读取规则目录…</p></div>
+        <a class="button" href="/api/rules/download" download>下载规则表</a>
+      </div>
+      <form id="upload">
+        <div class="files">
+          {% for role, title, description, hint in [
+            ('report','待校对颗粒度表','核对字段原值，定位异常单元格。','含主体行与字段原值的报表'),
+            ('load','复核依据表','提供分时电量、电价及合同成交额。','含「汇总」页的负荷侧基础数据')
+          ] %}
+          <div class="file-card" data-role="{{ role }}">
+            <h3><label for="file-{{ role }}">{{ title }}</label></h3><p>{{ description }}</p>
+            <div class="file-box"><strong class="file-name">待选择工作簿</strong><small class="file-meta">{{ hint }}</small></div>
+            <input type="file" id="file-{{ role }}" name="{{ role }}" accept=".xlsx" required>
+          </div>
+          {% endfor %}
+        </div>
+        <div class="form-footer">
+          <div class="actions">
+            <button type="button" id="newTask" hidden>新建核验</button>
+            <button id="uploadButton" class="primary">上传并识别两表</button>
+            <button type="button" id="start" class="primary" hidden>确认并开始核对</button>
+            <button type="button" id="viewResults" class="primary" hidden>查看核对结果</button>
+          </div>
+        </div>
+      </form>
+      <div id="progressBox" hidden>
+        <p id="status" role="status"></p>
+        <details id="sources"><summary>查看源文件</summary><div id="sourceData"></div></details>
+      </div>
+    </section>
+    <section class="history-panel"><h2>历史任务</h2><label class="sr" for="history">选择历史任务</label>
+      <select id="history"><option value="">选择任务继续查看</option></select><button id="refresh">刷新任务</button>
+    </section>
+    <details class="catalog-panel"><summary>查看内置规则目录</summary><div id="catalog"></div></details>
+  </div>
+  <div id="resultPage" hidden>
+    <section class="task-banner"><div><strong id="taskName"></strong><p id="taskMeta"></p><p id="monthWarning" role="alert" hidden></p></div><button class="link" id="back">返回数据准备</button></section>
+    <section class="panel result-panel">
+      <div class="section-head"><div><h2 id="resultTitle">颗粒度表核对结果</h2><p id="resultHint" class="sr">按原表主体行、字段列展示，差异直接标在对应单元格。</p></div>
+        <a class="button" id="export" download>导出全部核对结果</a></div>
+      <div class="metrics" aria-label="校验统计">
+        {% for key, label in [('all','个主体'),('subject_consistent','个一致'),('subject_diff','个不一致'),('subject_missing','个缺少依据')] %}
+          <button class="metric" data-scope="{{ key }}"><strong>—</strong><span>{{ label }}</span></button>
+        {% endfor %}
+      </div>
+      <p id="metricNote" class="metric-note"></p>
+      <p id="approvalFeedback" class="approval-feedback" role="status" hidden></p>
+      <div class="toolbar">
+        <div><label class="sr" for="search">搜索主体、编码或字段</label><input type="search" id="search" placeholder="搜索主体、编码或字段">
+          <label for="statusFilter" class="sr">结论筛选</label>
+          <select id="statusFilter"><option value="">全部结论</option>{% for state in ['不一致','依据不足','一致'] %}<option>{{ state }}</option>{% endfor %}</select>
+          <label class="pending-filter"><input type="checkbox" id="pendingOnly"> 只看待审批</label></div>
+        <label class="field-select">显示字段 <select id="fields"></select></label>
+      </div>
+      <div class="legend"><div>
+        <span><i class="diff"></i>不一致</span><span><i class="missing"></i>依据不足</span><span><i class="pass"></i>一致</span>
+      </div><small>格内显示原值与本次核算值，点击右侧「审批」可批量处理该主体全部待审批异常</small></div>
+      <div id="grid" tabindex="0" role="region" aria-label="逐主体逐字段核验结果" aria-busy="false"></div>
+      <div class="pager">
+        <span id="page" role="status"></span>
+        <nav id="pageNav" aria-label="核验结果分页" aria-controls="grid" hidden>
+          <button id="prev" type="button" aria-label="上一页" title="上一页">‹</button>
+          <span id="pageNumbers"></span>
+          <button id="next" type="button" aria-label="下一页" title="下一页">›</button>
+        </nav>
+      </div>
+      <details class="result-summary"><summary>审批概况</summary>
+        <p id="approvalSummary" class="approval-summary" role="status"></p>
+      </details>
+    </section>
+  </div>
+</main>
+<dialog id="detail" aria-labelledby="detailDialogTitle">
+  <div class="detail-dialog-header"><h2 id="detailDialogTitle">单元格校验说明</h2><button id="close" autofocus>关闭</button></div>
+  <div class="detail-dialog-body">
+  <div class="detail-field-heading"><h3 id="detailTitle"></h3><span id="detailConclusion" class="detail-status"></span></div>
+  <p id="detailSubject"></p><div id="detailChecks"></div>
+  <p id="detailError" role="alert" hidden></p>
+  </div>
+</dialog>
+<dialog id="subjectApprovalDialog" aria-labelledby="subjectApprovalTitle">
+  <div class="subject-approval-head"><div class="subject-approval-heading"><span id="subjectConfirmIcon" class="subject-confirm-icon" aria-hidden="true" hidden>✓</span><h2 id="subjectApprovalTitle">异常项审批</h2></div>
+    <button id="closeSubjectApproval" class="icon-close" aria-label="关闭异常项审批">×</button></div>
+  <div class="subject-approval-content">
+    <p id="subjectApprovalName" class="subject-approval-name"></p>
+    <p class="subject-approval-hint">包含该主体所有字段的待审批异常项。</p>
+    <div id="subjectApprovalChoose">
+      <div class="subject-selection" aria-label="快速选择审批项目">
+        <label><input type="checkbox" id="subjectSelectAll">全选异常项</label>
+        <label class="selection-diff"><input type="checkbox" id="subjectSelectDiff">不一致 <span id="subjectDiffCount"></span></label>
+        <label class="selection-missing"><input type="checkbox" id="subjectSelectMissing">依据不足 <span id="subjectMissingCount"></span></label>
+        <button id="subjectReload" class="link" type="button">刷新项目</button>
+      </div>
+      <div id="subjectApprovalItems" class="subject-approval-items"></div>
+    </div>
+    <section id="subjectApprovalPreview" hidden>
+      <div id="subjectPreviewTypes" class="subject-confirm-types" aria-label="所选异常类型"></div>
+      <p id="subjectPreviewHint"></p>
+    </section>
+    <p id="subjectApprovalError" role="alert" hidden></p>
+  </div>
+  <div class="subject-approval-footer"><span id="subjectApprovalSelected" role="status">已选 0 项</span>
+    <div class="export-actions"><button id="subjectReject" class="reject" disabled>不通过（0）</button>
+      <button id="subjectApprove" class="primary" disabled>审批通过（0）</button>
+      <button id="subjectBackToChoose" hidden>返回选择</button>
+      <button id="subjectConfirm" class="primary" hidden>确认提交</button></div></div>
+</dialog>
+</body>
+</html>
