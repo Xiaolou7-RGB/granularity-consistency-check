@@ -7,6 +7,11 @@ import re
 
 REFERENCE = Path(__file__).resolve().parents[1] / 'rules' / 'algorithm_reference.json'
 
+# 新任务的分步算法随规则目录一起写入 rules.json，来自说明书「3_字段计算规格」的
+# 逐字段公式；不再读取旧《分步算法版》工作簿。文件名只用于导出时的口径来源一栏。
+SPEC_FILE = '颗粒度表计算规则_开发说明书_v2.xlsx'
+SPEC_SHEET = '3_字段计算规格'
+
 # The supplied workbook numbers its pre-check parameters T02, T09, T11…; those codes
 # mean nothing outside that checklist, so they are spelled out for readers. The raw
 # D-column text stays untouched in the packaged reference for traceability.
@@ -48,6 +53,8 @@ CODE = re.compile(r'(?:清单|见|取|按)?\s*T\d{2}(?:\s*[/、]\s*T\d{2})*')
 
 def plain_terms(text):
     """Describe the pre-check parameters in words instead of checklist codes."""
+    # Historical snapshots retain their text on disk; the current UI uses two conclusions.
+    text = text.replace('一致/不一致/依据不足', '一致/不一致').replace('依据不足', '不一致')
     for source, words in TERMS.items():
         text = text.replace(source, words)
     text = CODE.sub('', text)
@@ -75,6 +82,13 @@ def load_reference():
 
 
 def algorithm_reference(rule):
+    steps = rule.get('steps') or []
+    if steps:
+        return {'file': SPEC_FILE, 'sheet': SPEC_SHEET, 'source_row': rule.get('source_row'),
+                'steps': [{'title': step['title'], 'body': step['body']} for step in steps],
+                'stage': rule.get('stage'), 'field_status': rule.get('field_status'),
+                'display_only': True}
+    # 历史任务保留各自的旧快照与旧分步算法，不用新口径解释旧结果。
     try:
         reference = load_reference()
     except (OSError, ValueError):

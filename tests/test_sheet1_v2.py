@@ -1,291 +1,543 @@
-"""T01 and T04–T11 boundaries. All data in this file is synthetic."""
-from collections import Counter
-from dataclasses import asdict
-from decimal import Decimal as D, localcontext
-from pathlib import Path
-from hashlib import sha256
-from io import BytesIO
-import json
+"""Synthetic coverage of the v2 (S0–S6) calculation contract.
+
+All workbooks and aggregates in this module are synthetic: no business file is
+read.  The helper functions are shared by the precision and narrative tests.
+"""
+from decimal import Decimal as D
+
 import pytest
-from openpyxl import load_workbook
-from app.rules.catalog import from_excel, load, effective_version
-from app.rules.v2 import Computation, calculate
-from app.services.importer_v2 import Aggregate, recovery
+
 from app.ingest.excel import Cell
+from app.rules import spec_v2 as S
+from app.rules.catalog import load
+from app.rules.engine import DIFF, PASS
+from app.rules.v2 import Computation, calculate
 from app.services.importer import encode_cells
+from app.services.importer_v2 import Aggregate, recovery
+from app.services.jobs import validate_conditions
+
+PARAMS = {'annual_reference_price': D('344.845'), 'monthly_reference_price': D('397.575')}
+PARAM_TEXT = {'annual_reference_price': '344.845', 'monthly_reference_price': '397.575'}
+
 
 def source(**changes):
-    values={c:'0' for c in ('G','I','J','L','AC','AE','AF','AH','AI','AK','AL','AN','AO','AQ','Y','Z','AA','AB')}
-    values.update(A='测试主体',B='0001',C='售电公司',**changes)
-    return {c:Cell(c+'2',D(v) if c not in ('A','B','C') and v is not None else v,str(v) if v is not None else None,'n' if c not in ('A','B','C') else 's') for c,v in values.items()}
+    """One synthetic load-side interval row (汇总 columns as typed cells)."""
+    values = {c: '0' for c in (
+        'G', 'I', 'J', 'L', 'AC', 'AE', 'AF', 'AH', 'AI', 'AK',
+        'AL', 'AN', 'AO', 'AQ', 'Y', 'Z', 'AA', 'AB', 'AR', 'AS')}
+    values.update(A='测试主体', B='0001', C='售电公司', **changes)
+    return {c: Cell(c + '2', D(v) if c not in ('A', 'B', 'C') and v is not None else v,
+                    str(v) if v is not None else None,
+                    'n' if c not in ('A', 'B', 'C') else 's') for c, v in values.items()}
 
-def dataset(rows=None,options=None,**target):
-    a=Aggregate(options)
-    for i,row in enumerate(rows or [source(Y='2',AA='3')],2):a.add(i,row)
-    diag=dict(schema='sheet1-v2',month='2026-10',conditions=options or {},catalog=load(),load={'quality_failures':{}},report={})
-    values={r['column']:Cell(r['column']+'2',D(0),'0','n') for r in load()['rules']}
-    values.update({c:Cell(c+'2',v,v,'s') for c,v in dict(B='0001',C='测试主体',D='售电公司',E='普通',F='2026-10').items()})
-    values['A']=Cell('A2',D(1),'1','n')
-    for c,v in target.items():values[c]=Cell(c+'2',D(v) if v is not None else None,v,'n')
-    subjects=[dict(row=2,code='0001',name='测试主体',cells=encode_cells(values))]
-    return subjects,{'0001':a},diag
 
-def run(data):
-    s,a,d=data
-    results,_=calculate('synthetic',s,a,{},[],None,d)
-    return {(r['rule_id'],r['check_type']):r for r in results}
+def aggregate(*rows, options=None):
+    result = Aggregate(options)
+    for number, row in enumerate(rows, 2):
+        result.add(number, row)
+    return result
 
-def test_t01_sheet1_only_and_content_version(tmp_path):
-    path=Path('docs/颗粒度表字段规则梳理_补充颗粒度表核验版.xlsx')
-    assert sha256(path.read_bytes()).hexdigest()=='8a4fc242614856ca1c34da4048f87d68e1e789addb435681eb2892587dbccbe6'
-    wb=load_workbook(path)
-    for ws in list(wb):
-        if ws.title!='Sheet1':wb.remove(ws)
-    only=tmp_path/'only.xlsx';wb.save(only)
-    original=from_excel(path)
-    assert [asdict(r) for r in original]==[asdict(r) for r in from_excel(only)]==load()['rules']
-    assert effective_version([asdict(r) for r in original])==effective_version([asdict(r) for r in from_excel(only)])==load()['version']
-    assert sorted(Counter(r.capability for r in original).values())==[1,1,1,7,8,21,33]
-    before=json.dumps([asdict(r) for r in original],sort_keys=True)
-    for cell in ('M8','N8'):
-        wb['Sheet1'][cell]=wb['Sheet1'][cell].value+' 修改'
-        wb.save(only)
-        after=json.dumps([asdict(r) for r in from_excel(only)],sort_keys=True)
-        assert sha256(before.encode()).digest()!=sha256(after.encode()).digest()
-        assert effective_version([asdict(r) for r in from_excel(only)])!=load()['version']
-    wb.close()
 
-def test_t04_t05_t06_independent_and_auxiliary_no_target_pollution():
-    a=run(dataset(I='3',N='2',P='1',H='4',J='1'))
-    b=run(dataset(I='4',N='2',P='1',H='4',J='1'))
-    assert a['R09','independent']['calculated']==b['R09','independent']['calculated']=='3'
-    assert D(b['R09','independent']['difference'])==1
-    assert D(b['R10','auxiliary_relation']['difference'])==1
-    assert a['R16','independent']['calculated']==b['R16','independent']['calculated']=='1'
-    assert D(b['R16','auxiliary_relation']['difference'])==-1
-    assert a['R10','auxiliary_relation']['evidence']['comparison_label']=='仅表内勾稽一致'
-    assert not any(k in a for k in [('R08','auxiliary_relation'),('R09','auxiliary_relation'),('R14','auxiliary_relation')])
+def make_subject(row=2, code='0001', name='测试主体', kind='售电公司', month='2026-10',
+                 formats=None, **target):
+    """One report subject; kwargs override the 72 target cells by column letter."""
+    values = {rule['column']: Cell(f"{rule['column']}{row}", D(0), '0', 'n')
+              for rule in load()['rules']}
+    values.update({
+        'A': Cell(f'A{row}', D(row - 1), str(row - 1), 'n'),
+        'B': Cell(f'B{row}', code, code, 's'),
+        'C': Cell(f'C{row}', name, name, 's'),
+        'D': Cell(f'D{row}', kind, kind, 's'),
+        'E': Cell(f'E{row}', '普通', '普通', 's'),
+        'F': Cell(f'F{row}', month, month, 's'),
+    })
+    for column, value in target.items():
+        number_format = (formats or {}).get(column, 'General')
+        values[column] = Cell(f'{column}{row}', D(value) if value is not None else None,
+                              value, 'n', None, number_format)
+    return dict(row=row, code=code, name=name,
+                cells=encode_cells(values, include_number_format=True))
 
-def test_t07_pairs_candidate_single_missing_zero_and_missing_slot():
-    data=dataset([source(AC='7.5',AE='4125'),source(AC=None,AE=None)],S='550')
-    r=run(data)['R19','available_value_comparison']
-    assert D(r['calculated'])==550 and r['status']=='一致'
-    assert r['difference']==0 and 'candidate' not in r['evidence']
-    assert r['evidence']['source_gap'] and r['evidence']['level']=='已有数据核验'
-    assert r['evidence']['pairs']['AC']['double_blank']==1
-    one=run(dataset([source(AC='2',AE='100'),source(AC=None,AE='180')]))['R19','available_value_comparison']
-    assert D(one['calculated'])==50 and one['evidence']['pairs']['AC']['single_missing']==1
-    assert one['status']=='存在差异' and one['difference']==-50
-    zero=run(dataset([source(AC='0',AE='0')]))['R19','independent']
-    assert zero['calculated'] is None and '零分母' in zero['reason']
-    data[2]['load']['quality_failures']={'0001':{'missing':['一个完整时点']}}
-    assert run(data)['R19','independent']['calculated'] is None
 
-@pytest.mark.parametrize('reported,status,difference',[
-    ('1001946.695','一致',D(0)),
-    ('1001947.695','存在差异',D(1)),
-    (None,'依据不足',None),
+def diagnostics():
+    return dict(schema='sheet1-v2', month='2026-10', conditions={}, catalog=load(),
+                load={'quality_failures': {}}, report={})
+
+
+def dataset(rows=None, code='0001', options=None, **target):
+    """Single-subject synthetic task: one aggregate plus one report row."""
+    rows = rows if rows is not None else [source(Y='2', AA='3')]
+    return [make_subject(code=code, **target)], {code: aggregate(*rows, options=options)}, diagnostics()
+
+
+def ledger(entries, options=None):
+    """Multi-subject synthetic task.
+
+    ``entries`` is a list of dicts with ``code``, optional ``row``, ``load``
+    (list of interval rows), ``report`` (target cells) and ``formats``.
+    """
+    subjects, aggregates = [], {}
+    for index, entry in enumerate(entries):
+        code = entry['code']
+        subjects.append(make_subject(code=code, row=entry.get('row', index + 2),
+                                     formats=entry.get('formats'),
+                                     **entry.get('report', {})))
+        aggregates[code] = aggregate(*(entry.get('load') or [source()]), options=options)
+    return subjects, aggregates, diagnostics()
+
+
+def run(data, parameters=None):
+    subjects, aggregates, diag = data
+    results, coverage = calculate('synthetic', subjects, aggregates,
+                                  parameters or PARAMS, [], None, diag)
+    return {result['column']: result for result in results}, coverage
+
+
+def rule_for(column):
+    return next(rule for rule in load()['rules'] if rule['column'] == column)
+
+
+# --------------------------------------------------------------------------
+# A. 逐点指标：舍入顺序
+# --------------------------------------------------------------------------
+
+def test_aggregate_rounds_quantity_price_and_point_fee_before_month_sum():
+    rows = [
+        source(Y='1.23456', Z='1.005', AA='2.0', AB='2.004',
+               G='10', I='100', J='1', L='10', AC='2', AE='20', AF='3', AH='30',
+               AI='4', AK='40', AL='5', AN='50', AO='6', AQ='60'),
+        source(Y='10', Z='30.009', AA='12', AB='20.006',
+               G='20', I='200', J='2', L='20', AC='4', AE='40', AF='6', AH='60',
+               AI='8', AK='80', AL='10', AN='100', AO='12', AQ='120'),
+    ]
+    view = aggregate(*rows)
+    # O: 1.2346 × 1.01 → 1.25；10 × 30.01 → 300.10
+    assert view.metrics['O'] == D('301.35')
+    # Q: 0.7654 × 2.00 → 1.53；2 × 20.01 → 40.02
+    assert view.metrics['Q'] == D('41.55')
+    # W: (310 − 31 × 1.005) + (620 − 62 × 30.009) = −961.713（逐点不取整、日前价用原值）
+    assert view.metrics['W'] == D('-961.713')
+    # AM: 第二点跌破 0.9 倍且日前价更高：(10.8 − 10) × 1.05 × (30.01 − 20.01)
+    assert view.metrics['AM'] == D('8.40')
+
+
+def test_rounding_price_to_two_places_changes_the_month_fee():
+    row = source(Y='1.23456', Z='1.005')
+    rounded_price = aggregate(row).metrics['O']
+    # 若先把量价合计再乘未舍入价，本题会得到 1.24 而不是 1.25。
+    naive = (D('1.2346') * D('1.005')).quantize(D('0.01'))
+    assert rounded_price == D('1.25')
+    assert naive == D('1.24')
+    assert rounded_price != naive
+
+
+# --------------------------------------------------------------------------
+# B. S0 自算参数
+# --------------------------------------------------------------------------
+
+def s0_dataset(**target):
+    rows = [source(Y='1000', Z='400', AA='1200', AB='450', G='100', I='50000',
+                   AR='400000', AS='90000')]
+    return dataset(rows, **{'I': '1200', **target})
+
+
+def test_s0_derives_market_parameters_from_the_load_side():
+    subjects, aggregates, diag = s0_dataset()
+    s0 = Computation(aggregates, subjects, diag, PARAMS).s0
+    assert s0['sO'] == D('400000.00')
+    assert s0['sQ'] == D('90000.00')
+    assert s0['sW'] == D('10000.00')
+    assert s0['sI0'] == D('1200')
+    # 490000 ÷ 1200 = 408.333…，展示值保留 3 位；AD 内部使用全精度。
+    assert s0['spot_raw'].quantize(D('0.000001')) == D('408.333333')
+    assert s0['spot'] == D('408.333')
+    assert s0['AD'] == D('49000.00')
+    assert s0['AE'] == D('391415.40')
+    assert s0['AF'] == D('500000.00')
+    assert s0['AG'] == D('-59584.60')
+    assert s0['excess'] == D('10.76')
+    assert s0['year_spread'] == D('-52.73')
+    assert s0['L'] == D('1200')
+    # 整体现货电费用全精度现货价，而不是取 3 位的 408.333。
+    assert s0['AD'] != D('1200') * D('408.333') * D('0.10')
+
+
+# --------------------------------------------------------------------------
+# C. 继承列（2026-12-09 起不再单列状态，按三态给出结论）
+# --------------------------------------------------------------------------
+
+def test_inherited_columns_report_two_state_conclusions():
+    subjects, aggregates, diag = s0_dataset(H='100', AY=None, BB=None, G='100')
+    results, coverage = run((subjects, aggregates, diag))
+    # 原表有值：以原值作核算值，判一致，并注明未独立复算。
+    h = results['H']
+    assert h['status'] == PASS
+    assert h['check_type'] == 'inherited'
+    assert h['calculated'] == h['reported']
+    assert h['evidence']['level'] == '取自报表'
+    assert '未做独立复算' in h['evidence']['note']
+    # 原表空白：判一致，注明本月无该项，不生成核算值。
+    blank = results['AY']
+    assert blank['status'] == PASS and blank['calculated'] is None
+    assert blank['evidence'].get('blank') is True
+    # 30 个继承列只使用一致/不一致两态。
+    assert len(S.INHERITED_COLUMNS) == 30
+    assert coverage['inherited_checks'] == 30
+    assert sum(coverage['cell_statuses'].values()) == 72
+    assert set(coverage['cell_statuses']) <= {PASS, DIFF}
+
+
+def test_inherited_relations_are_recomputed_from_the_report():
+    # G = H + AY + BB：抄表 100、追退补 +3，报表 G 写 103 → 一致；写 104 → 不一致。
+    for reported, expected in (('103', PASS), ('104', DIFF)):
+        subjects, aggregates, diag = s0_dataset(G=reported, H='100', AY='3', BB=None)
+        result = run((subjects, aggregates, diag))[0]['G']
+        assert result['status'] == expected
+        assert result['evidence']['level'] == '表内勾稽'
+        assert D(result['calculated']) == D('103')
+    # BQ = BP + AL + AN + AP
+    subjects, aggregates, diag = s0_dataset(BP='1000', AL='10', AN='-4', AP='0', BQ='1006')
+    assert run((subjects, aggregates, diag))[0]['BQ']['status'] == PASS
+    # BS = BP / H（最终口径：除数取抄表电量 H，不是总结算电量 G）
+    subjects, aggregates, diag = s0_dataset(BP='1000', H='2', G='2', BS='500')
+    assert run((subjects, aggregates, diag))[0]['BS']['status'] == PASS
+
+
+def test_inherited_columns_never_require_manual_approval():
+    subjects, aggregates, diag = s0_dataset(H='100', G='100', BP='10', BQ='10')
+    results, coverage = run((subjects, aggregates, diag))
+    required = [result for result in results.values() if result['status'] == DIFF]
+    assert coverage['required_approvals'] == len(required)
+    assert all(result['check_type'] != 'inherited' or result['status'] == PASS for result in required)
+
+
+def test_result_status_has_only_two_conclusions():
+    from app.services.result_status import STATUSES, display_status, verification_method
+    assert STATUSES == ('不一致', '一致')
+    # 历史任务里可能残留第四状态，展示层按“一致”换算。
+    assert display_status('无需复算') == '一致'
+    assert display_status('存在差异') == '不一致'
+    assert display_status('依据不足') == '不一致'
+    assert verification_method('inherited', {'schema': 'sheet1-v2'}) == '直接取原值'
+    assert verification_method('inherited', {'schema': 'sheet1-v2', 'level': '表内勾稽'}) == '颗粒度报表内公式核验'
+    assert verification_method('independent', {'schema': 'sheet1-v2'}) == '负荷侧基础数据核验'
+    assert verification_method('structure_identity', {'schema': 'sheet1-v2'}) == '颗粒度报表内公式核验'
+
+
+# --------------------------------------------------------------------------
+# D. 已实现列：一致 / 不一致与差额方向
+# --------------------------------------------------------------------------
+
+FULL_TARGETS = dict(O='400000', Q='60000', W='-10000', V='150', Y='100', Z='0.1',
+                    AH='1', AJ='-12584.6', AL='0', AN='-8400', BO='467415.4',
+                    H='1100', I='1000', L='1000')
+
+
+def full_dataset(**overrides):
+    targets = {**FULL_TARGETS, **overrides}
+    rows = [source(Y='1000', Z='400', AA='1200', AB='300', G='100', I='50000', AI='50',
+                   AR='400000', AS='60000')]
+    return dataset(rows, **targets)
+
+
+IMPLEMENTED = [
+    ('O', '400000', '400001', D('1')),
+    ('V', '150', '150.5', D('0.5')),
+    ('Y', '100', '101', D('1')),
+    ('Z', '0.1', '0.2', D('0.1')),
+    ('AH', '1', '2', D('1')),
+    ('AJ', '-12584.6', '-12584.59', D('0.01')),
+    ('AL', '0', '5', D('5')),
+    ('AN', '-8400', '-8399', D('1')),
+    ('BO', '467415.4', '467415.5', D('0.1')),
+]
+
+
+@pytest.mark.parametrize('column,expected,mismatch,delta', IMPLEMENTED,
+                         ids=[item[0] for item in IMPLEMENTED])
+def test_implemented_column_agrees_and_difference_is_reported_minus_expected(
+        column, expected, mismatch, delta):
+    results, _ = run(full_dataset())
+    result = results[column]
+    assert result['status'] == PASS == '一致'
+    assert D(result['calculated']) == D(expected)
+    assert result['difference'] == 0
+    assert result['evidence']['difference_direction'] == 'reported - expected'
+    assert result['evidence']['target'].startswith(f'report/sheet1!{column}')
+
+    results, _ = run(full_dataset(**{column: mismatch}))
+    result = results[column]
+    assert result['status'] == DIFF == '存在差异'
+    assert D(result['calculated']) == D(expected)
+    assert D(result['difference']) == delta
+    assert D(result['evidence']['difference_text']) == delta
+    assert result['evidence']['difference_direction'] == 'reported - expected'
+
+
+def test_market_columns_use_the_shared_s0_value():
+    results, _ = run(full_dataset())
+    assert D(results['O']['calculated']) == D('400000')
+    assert D(results['Q']['calculated']) == D('60000')
+    assert D(results['W']['calculated']) == D('-10000')
+    assert D(results['AJ']['calculated']) == D('-12584.6')
+    assert D(results['AN']['calculated']) == D('-8400')
+
+
+# --------------------------------------------------------------------------
+# E. 零分母与缺源
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize('column', ['H', 'I'])
+@pytest.mark.parametrize('kind,value', [('n', None), ('n', ''), ('s', '  '), ('e', '#VALUE!')])
+def test_required_usage_input_fails_only_its_dependencies(column, kind, value):
+    data = full_dataset(**{column: None})
+    data[0][0]['cells'][column].update(kind=kind, value=value)
+    results, coverage = run(data)
+    affected = ('H', 'G', 'J', 'K', 'BO', 'BR', 'BS', 'BT') if column == 'H' else (
+        'I', 'J', 'P', 'K', 'Z', 'AB', 'L', 'AH', 'AJ', 'AK', 'AL', 'AN', 'AP', 'BO', 'BR')
+    for field in affected:
+        result = results[field]
+        assert result['status'] == DIFF, (field, result)
+        assert result['calculated'] is None and result['difference'] is None
+        assert result['reason'] and result['evidence']['comparison_unavailable'] is True
+    for field in ('N', 'O', 'Q', 'R', 'T', 'V', 'W', 'Y', 'AA', 'AQ', 'AT', 'AM', 'AO', 'M', 'AD'):
+        assert results[field]['calculated'] is not None, (column, field, results[field])
+    assert coverage['cell_count'] == 72
+    assert set(coverage['cell_statuses']) <= {PASS, DIFF}
+
+
+def test_missing_i_does_not_create_a_partial_market_total_or_allocations():
+    data = ledger([
+        dict(code='0001', load=[source(AA='5', AB='100')], report=dict(H='120', I=None)),
+        dict(code='0002', load=[source(AA='5', AB='100')], report=dict(H='150', I='100')),
+    ])
+    subjects, aggregates, diag = data
+    results, coverage = calculate('synthetic', subjects, aggregates, PARAMS, [], None, diag)
+    by_cell = {(result['row'], result['column']): result for result in results}
+    for row in (2, 3):
+        for column in ('L', 'AH', 'AJ', 'AL', 'AN', 'AP'):
+            result = by_cell[row, column]
+            assert result['status'] == DIFF
+            assert result['calculated'] is None and result['difference'] is None
+        assert by_cell[row, 'O']['calculated'] is not None
+    assert by_cell[3, 'K']['calculated'] is not None
+    assert 'I2' in by_cell[3, 'L']['reason']
+    assert coverage['self_computed']['L'] is None
+    assert subjects[0]['cells']['I']['value'] is None
+
+
+@pytest.mark.parametrize('column', ['S', 'U', 'Z', 'AB', 'BR', 'BS', 'BT'])
+@pytest.mark.parametrize('reported', ['0', '12.5', None])
+def test_zero_denominator_returns_blank_and_numeric_original_is_inconsistent(column, reported):
+    overrides = {column: reported}
+    if column in ('Z', 'AB'):
+        overrides['I'] = '0'
+    if column in ('BR', 'BS', 'BT'):
+        overrides['H'] = '0'
+    results, _ = run(full_dataset(**overrides))
+    result = results[column]
+    assert result['calculated'] is None and result['difference'] is None
+    assert result['status'] == (PASS if reported is None else DIFF)
+    if reported is None:
+        assert result['evidence']['blank_report'] is True
+    else:
+        assert result['evidence']['comparison_unavailable'] is True
+        assert '0' in result['reason'] and 'candidate' not in result['evidence']
+    if 'H' in overrides:
+        assert results['H']['status'] == PASS and D(results['H']['calculated']) == 0
+    if 'I' in overrides:
+        assert results['I']['status'] == PASS and D(results['I']['calculated']) == 0
+
+
+@pytest.mark.parametrize('market_price_missing', [False, True])
+def test_zero_realtime_quantity_uses_complete_market_realtime_weighted_price(market_price_missing):
+    data = ledger([
+        dict(code='0001', load=[source(AA='0', AB='777')],
+             report=dict(H='110', I='100', K='4007.72'), formats={'K': '0.00'}),
+        dict(code='0002', load=[source(AA='2', AB='100.123456', AR='1000', AS='50')],
+             report=dict(H='110', I='100', K='1001.23'), formats={'K': '0.00'}),
+        dict(code='0003', load=[source(AA='6', AB=None if market_price_missing else '500.987654',
+                                       AR='3000', AS='50')], report=dict(H='110', I='100')),
+    ])
+    subjects, aggregates, diag = data
+    results, _ = calculate('synthetic', subjects, aggregates, PARAMS, [], None, diag)
+    by_cell = {(result['row'], result['column']): result for result in results}
+    fallback = by_cell[2, 'K']
+    normal = by_cell[3, 'K']
+    assert normal['status'] == PASS and D(normal['calculated']) == D('1001.23')
+    assert normal['evidence']['price_fallback'] is False
+    if market_price_missing:
+        assert fallback['status'] == DIFF
+        assert fallback['calculated'] is None and fallback['difference'] is None
+        assert '全市场实时电量或实时电价缺失' in fallback['reason']
+    else:
+        # (2×100.123456 + 6×500.987654)÷8 = 400.7716045；现货参考价是 512.5。
+        assert fallback['status'] == PASS and D(fallback['calculated']) == D('4007.72')
+        assert fallback['evidence']['weighted_price'] == '400.7716045'
+        assert fallback['evidence']['price_fallback'] is True
+        assert fallback['evidence']['weighted_price_scope'] == '全市场'
+        assert fallback['evidence']['selection']['scope'] == 'all'
+        assert fallback['evidence']['record_count'] == 3
+    assert by_cell[2, 'O']['calculated'] is not None
+
+
+def test_zero_buy_quantity_is_inconsistent_without_zero_price():
+    results, _ = run(dataset())
+    result = results['S']
+    assert result['status'] == DIFF
+    assert result['evidence']['comparison_unavailable'] is True
+    assert result['calculated'] is None
+    assert result['difference'] is None
+    assert '日滚买入电量合计为 0' in result['reason']
+
+
+def test_subject_missing_from_load_side_is_inconsistent_for_computed_columns():
+    data = dataset()
+    data[0][0]['code'] = '9999'
+    data[0][0]['cells']['B']['value'] = '9999'
+    results, _ = run(data)
+    for column in ('O', 'V', 'Y', 'Z', 'AH', 'AJ', 'AL', 'AN', 'BO'):
+        result = results[column]
+        assert result['status'] == DIFF, (column, result['reason'])
+        assert result['evidence']['comparison_unavailable'] is True
+        assert result['calculated'] is None
+    assert '无匹配记录' in results['O']['reason']
+
+
+# --------------------------------------------------------------------------
+# F. 尾差回填闭合
+# --------------------------------------------------------------------------
+
+def tail_dataset():
+    entries = [
+        dict(code='0001', row=2,
+             load=[source(Y='0', Z='400', AA='4', AB='500', G='10', I='3006.44', AS='2000')],
+             report=dict(I='1')),
+        dict(code='0002', row=3,
+             load=[source(Y='0', Z='400', AA='4', AB='500', AS='2000')],
+             report=dict(I='7')),
+    ]
+    return ledger(entries)
+
+
+def test_tail_allocation_closes_aj_and_al_for_two_subjects():
+    subjects, aggregates, diag = tail_dataset()
+    comp = Computation(aggregates, subjects, diag, PARAMS)
+    assert comp.s0['AG'] == D('3.00')
+    codes = [subject['code'] for subject in subjects]
+    _, coverage = run(tail_dataset())
+    assert coverage['cell_count'] == 144  # 2 主体 × 72 列
+    assert coverage['subcheck_count'] == 144
+    assert coverage['inherited_checks'] == 60
+    aj_total = sum((comp.compute(code, 'AJ').amount for code in codes), D(0))
+    al_total = sum((comp.compute(code, 'AL').amount for code in codes), D(0))
+    ak_pool = comp.pool('AK')
+    assert aj_total == comp.s0['AG']
+    assert al_total == -ak_pool
+    # 3.00 × 1/8 = 0.375 → 0.38，3.00 × 7/8 = 2.625 → 2.63，尾差 −0.01 回填给份额最大的主体。
+    assert comp.compute('0001', 'AJ').amount == D('0.38')
+    assert comp.compute('0002', 'AJ').amount == D('2.62')
+    assert comp.compute('0002', 'AJ').evidence['tail_allocation'] == '-0.01'
+    assert comp.compute('0001', 'AL').amount == D('-119.65')
+    assert comp.compute('0002', 'AL').amount == D('-837.56')
+
+
+# --------------------------------------------------------------------------
+# G. 开关与自检
+# --------------------------------------------------------------------------
+
+def test_annual_recovery_switch_off_returns_zero_with_evidence():
+    subjects, aggregates, diag = s0_dataset()
+    comp = Computation(aggregates, subjects, diag, PARAMS)
+    value = comp.compute('0001', 'AO')
+    assert value.amount == D(0)
+    assert value.evidence['switch'] == 'annual_recovery_enabled'
+    assert value.evidence['formula_inputs'] == ['AA', 'I']
+    results, _ = run((subjects, aggregates, diag))
+    assert D(results['AO']['calculated']) == 0
+    assert results['AO']['evidence']['switch'] == 'annual_recovery_enabled'
+
+
+def test_assertions_return_fourteen_items_and_internal_checks_pass():
+    subjects, aggregates, diag = tail_dataset()
+    _, coverage = run((subjects, aggregates, diag))
+    checks = coverage['assertions']
+    assert len(checks) == 14
+    assert [item['code'] for item in checks] == [f'AS-{index:02}' for index in range(1, 15)]
+    by_code = {item['code']: item for item in checks}
+    for code in ('AS-01', 'AS-07', 'AS-08'):
+        assert by_code[code]['passed'] is True, by_code[code]
+    for item in checks:
+        assert set(item) == {'code', 'label', 'passed', 'actual', 'expected', 'note', 'tolerance'}
+        assert isinstance(item['passed'], bool)
+
+
+# --------------------------------------------------------------------------
+# H. coverage 契约
+# --------------------------------------------------------------------------
+
+def test_coverage_exposes_the_v2_contract():
+    subjects, aggregates, diag = full_dataset()
+    results, coverage = run((subjects, aggregates, diag))
+    assert coverage['schema'] == 'sheet1-v2'
+    assert coverage['subject_count'] == 1
+    assert coverage['cell_count'] == 72
+    assert coverage['subcheck_count'] == 72
+    assert coverage['inherited_checks'] == 30
+    assert coverage['parameters'] == PARAM_TEXT
+    assert D(coverage['self_computed']['AG']) == D('-12584.60')
+    assert D(coverage['self_computed']['spot']) == D('383.333')
+    assert coverage['self_computed']['L'] == '1000'
+    for key in ('cell_statuses', 'subcheck_statuses', 'independent_comparisons',
+                'independent_pass', 'unavailable_checks', 'required_approvals', 'assertions'):
+        assert key in coverage
+    inherited = [result for result in results.values() if result['check_type'] == 'inherited']
+    assert len(inherited) == 30
+    assert coverage['inherited_pass'] == sum(result['status'] == PASS for result in inherited)
+    assert sum(coverage['cell_statuses'].values()) == 72
+
+
+# --------------------------------------------------------------------------
+# I. 输入条件
+# --------------------------------------------------------------------------
+
+def test_validate_conditions_fills_defaults_for_both_missing_parameters():
+    assert validate_conditions({}, '2026-10') == PARAM_TEXT
+    assert validate_conditions({'annual_reference_price': '300'}, '2026-10') == {
+        'annual_reference_price': '300', 'monthly_reference_price': '397.575'}
+
+
+def test_validate_conditions_accepts_named_prices_and_stringifies_them():
+    assert validate_conditions({'annual_reference_price': '300.5',
+                                'monthly_reference_price': 350}, '2026-10') == {
+        'annual_reference_price': '300.5', 'monthly_reference_price': '350'}
+
+
+@pytest.mark.parametrize('options', [
+    {'annual_reference_price': 'abc'},
+    {'annual_reference_price': '-1'},
+    {'monthly_reference_price': '0'},
+    {'annual_reference_price': 'NaN'},
 ])
-def test_r25_available_value_compares_despite_contract_gaps(reported,status,difference):
-    s,a,d=dataset([source(G='1001946.695',AC=None,AE=None)],Y=reported)
-    results,coverage=calculate('synthetic',s,a,{},[],None,d)
-    r=next(r for r in results if r['rule_id']=='R25')
-    assert r['check_type']=='available_value_comparison' and r['status']==status
-    assert D(r['calculated'])==D('1001946.695') and r['difference']==difference
-    assert r['evidence']['source_gap'] and 'candidate' not in r['evidence']
-    assert not Computation(a,d).compute('0001','Y').formal
-    assert next(r for r in results if r['rule_id']=='R26' and r['check_type']=='auxiliary_relation')['evidence']['independent_gap']
-    assert coverage['available_value_comparisons']>0
+def test_validate_conditions_rejects_invalid_prices(options):
+    with pytest.raises(ValueError, match='参考价须为'):
+        validate_conditions(options, '2026-10')
 
 
-def test_no_usable_records_or_incomparable_clues_do_not_compare_with_zero():
-    rows=[source(**{c:None for c in ('G','I','J','L','AC','AE','AF','AH','AI','AK','AL','AN','AO','AQ','Y','Z')})]
-    rs=run(dataset(rows,Y='0',O='0',AS='10',AR='2'))
-    for rule in ('R25','R15'):
-        r=rs[rule,'independent']
-        assert r['status']=='依据不足' and r['calculated'] is None and r['difference'] is None
-        assert 'candidate' not in r['evidence']
-    clue=rs['R45','price_clue']
-    assert clue['status']=='依据不足' and clue['calculated'] is None and D(clue['evidence']['candidate'])==5
+@pytest.mark.parametrize('old_key', [
+    'price_state', 'coefficient', 'parameters', 'output_precision', 'market_scope_confirmed'])
+def test_validate_conditions_rejects_legacy_keys(old_key):
+    with pytest.raises(ValueError, match='未知的核验条件'):
+        validate_conditions({old_key: 'x'}, '2026-10')
 
 
-def test_t08_contract_amounts_and_signed_sales():
-    rows=[source(AC='2',AE='100',AF='-2',AH='-100'),source(AC='3',AE='180',AF='-3',AH='-180')]
-    result=run(dataset(rows,S='56',T='-5',U='56'))
-    assert result['R19','independent']['calculated']=='56'
-    assert result['R20','independent']['calculated']=='-5'
-    assert result['R21','independent']['calculated']=='56'
-    for row in rows:
-        for col in ('AD','AG'):row[col]=Cell(col+'2',D('9999'),'9999','n')
-    changed=run(dataset(rows,S='56',T='-5',U='56'))
-    assert changed['R19','independent']['calculated']==result['R19','independent']['calculated']
-    assert changed['R21','independent']['calculated']==result['R21','independent']['calculated']
+# --------------------------------------------------------------------------
+# J. 单点回收边界（v2 仍沿用严格大于 10% 的口径）
+# --------------------------------------------------------------------------
 
-def test_t10_full_side_is_computed_once_not_sum_of_display_values():
-    options={'market_scope_confirmed':True,'price_state':'processed'}
-    s,a,d=dataset([source(AA='2')],options,L='5',I='2')
-    b=Aggregate(options);row=source(AA='3');b.add(4,row)
-    from copy import deepcopy
-    second=deepcopy(s[0]);second.update(row=3,code='0002');second['cells']['I']['value']='3'
-    a['0002']=b;s.append(second)
-    results,_=calculate('synthetic',s,a,{},[],None,d)
-    ls=[r for r in results if r['rule_id']=='R12']
-    assert all(D(r['calculated'])==5 for r in ls)
-    assert Computation(a,d).compute('0001','L').amount==5
-
-def test_new_r37_parameter_boundaries_and_explicit_units():
-    parameters={k:dict(value=v,month='2026-10',source='合成正式参数') for k,v in [('monthly_price','397.575'),('spot_price','469.816'),('contract_upper','1.1'),('contract_multiple','1.05')]}
-    for q,expected in [('110','0.00'),('110.001','0.08')]:
-        rs=run(dataset([source(G=q,AA='100')],{'parameters':parameters},AK=expected))
-        assert D(rs['R37','independent']['calculated'])==D(expected)
-        assert rs['R09','independent']['unit']=='MWh'
-
-def test_t09_price_state_rounding_and_clearing_columns_isolated():
-    rows=[source(Y='.5000',Z='1.01',AA='0',AB='1.01')]*2
-    unknown=run(dataset(rows,O='1.02'))['R15','available_value_comparison']
-    assert unknown['status']=='一致' and unknown['calculated']=='1.02' and unknown['difference']==0
-    confirmed=run(dataset(rows,{'price_state':'processed'},O='1.02',Q='-1.02'))
-    assert confirmed['R15','independent']['status']=='一致'
-    assert confirmed['R17','independent']['calculated']=='-1.02'
-    for row in rows:
-        for c in ('AR','AS','AT'):row[c]=Cell(c+'2',D('999999'),'999999','n')
-    assert run(dataset(rows,{'price_state':'processed'},O='1.02'))['R15','independent']['calculated']=='1.02'
-    assert recovery(D('1.10'),D('1'),D('1'),D('2'))==0
-    assert recovery(D('.90'),D('1'),D('2'),D('1'))==0
-    assert recovery(D('2'),D('1'),D('1'),D('2'))==D('.95')
-    assert recovery(D('0'),D('1'),D('2'),D('1'))==D('.95')
-    assert recovery(D('1.10001'),D('1'),D('1'),D('2'))==0
-
-def test_t10_parameters_scope_and_r41_branches():
-    s,a,d=dataset([source(G='1',I='100')])
-    c=Computation(a,d)
-    assert 'monthly_price' in c.compute('0001','AO').reason
-    assert c.compute('0001','X').reason and c.compute('0001','X').amount==100
-    def opts(annual,monthly):return {'parameters':{k:dict(value=v,month='2026-10',source='合成正式参数') for k,v in [('annual_price',annual),('monthly_price',monthly)]}}
-    for annual,monthly,expected in [('200','300',D(0)),('400','300',D('210'))]:
-        s,a,d=dataset([source(G='1',AA='5')],opts(annual,monthly))
-        assert Computation(a,d).compute('0001','AO').amount==expected
-    with pytest.raises(ValueError,match='contract_upper'):c.param('contract_upper')
-
-def test_t11_relationship_bounds_zero_and_precision():
-    r=run(dataset(V='8',Y='4',AT='1',I='0',AA='1',H=None,BO='8'))
-    assert D(r['R22','auxiliary_relation']['difference'])==3
-    assert r['R26','auxiliary_relation']['evidence']['business_anomaly']
-    assert r['R28','auxiliary_relation']['evidence']['business_anomaly']
-    assert r['R70','auxiliary_relation']['calculated'] is None
-    assert '绿电' in r['R44','auxiliary_relation']['reason']
-    z=run(dataset(H='0',I='4',BO='8'))['R70','auxiliary_relation']
-    assert z['calculated'] is None and '不能回退I' in z['reason']
-    valid=run(dataset(options={'green_scope_confirmed':True},AQ='10',AR='9'))['R44','green_bound']
-    assert valid['status']=='一致' and valid['evidence']['level']=='表内勾稽'
-
-def test_missing_report_keys_and_duplicate_grain_do_not_drop_cells():
-    s,a,d=dataset()
-    s[0]['code']='';s[0]['cells']['B']['value']=None
-    results,coverage=calculate('synthetic',s,a,{},[],None,d)
-    assert coverage['cell_count']==72 and all(r['status']=='依据不足' for r in results)
-    s[0]['code']='0001';s.append({**s[0],'row':3})
-    results,coverage=calculate('synthetic',s,a,{},[],None,d)
-    assert coverage['cell_count']==144 and not any(r['calculated'] for r in results)
-
-def test_t13_supplement_runs_without_independent_evidence():
-    rs=run(dataset(H='100',AY='2',BB='3',G='105',I='90',J='10'))
-    for rule in ('R07','R10'):
-        result=rs[rule,'auxiliary_relation']
-        assert result['status']=='一致'
-        assert result['evidence']['comparison_label']=='仅表内勾稽一致'
-        assert result['evidence']['independent_gap']
-        assert (rule,'independent') not in rs
-
-def test_t14_supplement_difference_is_approvable():
-    rs=run(dataset(H='100',AY='2',BB='3',G='106',I='90',J='11'))
-    for rule,expected in [('R07','105'),('R10','10')]:
-        result=rs[rule,'auxiliary_relation']
-        assert result['status']=='存在差异' and D(result['calculated'])==D(expected) and result['difference']==1
-        assert (rule,'independent') not in rs
-
-def test_t15_both_paths_missing_show_separate_causes():
-    rs=run(dataset(H='100',AY=None,BB='3',G='105',I='90',J='10'))
-    r7=rs['R07','auxiliary_relation']
-    assert r7['status']=='依据不足' and r7['calculated'] is None and 'AY' in r7['evidence']['auxiliary_gap']
-    assert '退补' in r7['evidence']['independent_gap']
-    r11=rs['R11','mixed_adjustment']
-    assert r11['status']=='一致' and r11['difference']==0
-    assert '价格处理未确认' in r11['evidence']['source_gap'] and '月度计量' in r11['evidence']['independent_gap']
-
-
-def test_t13_t15_mysql_grid_approvals_and_export_share_effective_results(tmp_path,monkeypatch):
-    from uuid import uuid4
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-    from sqlalchemy import insert
-    from sqlalchemy.orm import Session
-    from openpyxl import Workbook
-    from app.api import router
-    from app.config import settings
-    from app.storage.db import engine_for
-    from app.storage.models import Task,Result,Subject,SourceFile
-    from app.ingest.excel import fingerprint
-    from sqlalchemy.engine import make_url
-    assert make_url(settings.test_database_url).database!=make_url(settings.database_url).database
-    engine=engine_for(settings.test_database_url)
-    monkeypatch.setattr(settings,'data_dir',tmp_path)
-    app=FastAPI();app.include_router(router);app.state.engine=engine
-    with TestClient(app) as client:
-        for g,j,ay,status in [('105','10','2','一致'),('106','11','2','不一致'),('105','10',None,'依据不足')]:
-            y='1001946.695' if status=='一致' else '1001947.695' if status=='不一致' else None
-            tid=str(uuid4());s,a,d=dataset([source(G='1001946.695',AC=None,AE=None)],H='100',AY=ay,BB='3',G=g,I='90',J=j,Y=y)
-            results,coverage=calculate(tid,s,a,{},[],None,d)
-            directory=tmp_path/tid;directory.mkdir()
-            (directory/'rules.json').write_text(json.dumps(load(),ensure_ascii=False),encoding='utf-8')
-            wb=Workbook();ws=wb.active;ws.title='sheet1'
-            ws.append([r['name'] for r in load()['rules']]);ws.append([s[0]['cells'][r['column']]['value'] for r in load()['rules']]);wb.save(directory/'report.xlsx');wb.close()
-            with Session(engine) as session,session.begin():
-                session.add(Task(id=tid,month='2026-10',adjustment_version='T13-T15合成验收',phase='completed',rule_version=load()['version'],implementation_version='synthetic',coverage=coverage));session.flush()
-                session.execute(insert(Subject),[{**s[0], 'task_id':tid,'sheet':'sheet1'}])
-                session.execute(insert(Result),results)
-                session.add(SourceFile(task_id=tid,role='report',name='合成.xlsx',path=str(directory/'report.xlsx'),sha256=fingerprint(directory/'report.xlsx')))
-            grid=client.get(f'/api/tasks/{tid}/grid',params={'fields':'R07'}).json()
-            assert grid['items'][0]['cells']['R07']['state']==status
-            assert grid['items'][0]['cells']['R07']['verification_methods']==['颗粒表核验']
-            r7=client.get(f'/api/tasks/{tid}/results',params={'rule':'R07'}).json()['items']
-            assert len(r7)==1 and r7[0]['display_status']==status
-            detail=client.get(f"/api/tasks/{tid}/results/{r7[0]['id']}",params={'include_review':True}).json()
-            assert detail['result']['evidence']['independent_gap']
-            assert detail['result']['verification_method']=='颗粒表核验'
-            decision=client.post(f'/api/tasks/{tid}/reviews',json={'request_id':str(uuid4()),'result_id':r7[0]['id'],'decision':'通过'})
-            assert decision.status_code==(422 if status=='一致' else 200)
-            groups=client.get(f'/api/tasks/{tid}/approval-groups').json()['items']
-            assert not any(x['rule_id']=='R07' for x in groups)
-            cell=client.get(f'/api/tasks/{tid}/grid',params={'fields':'R25'}).json()['items'][0]['cells']['R25']
-            assert cell['state']==status
-            assert cell['verification_methods']==['负荷侧基础数据核验']
-            r25=client.get(f'/api/tasks/{tid}/results',params={'rule':'R25'}).json()['items']
-            assert len(r25)==1 and r25[0]['display_status']==status and r25[0]['candidate'] is None
-            assert D(r25[0]['calculated'])==D('1001946.695')
-            assert any(x['rule_id']=='R25' for x in groups)==(status!='一致')
-            detail=client.get(f"/api/tasks/{tid}/results/{r25[0]['id']}",params={'include_review':True}).json()
-            assert detail['approval']==('无需人工审批' if status=='一致' else '待审批')
-            assert detail['result']['verification_method']=='负荷侧基础数据核验'
-            assert any('只把量和电费都齐全的记录' in p for p in detail['paragraphs'])
-            combined=client.get(f'/api/tasks/{tid}/grid',params={'fields':'R16'}).json()['items'][0]['cells']['R16']
-            assert combined['verification_methods']==['负荷侧基础数据核验','颗粒表核验']
-            decision=client.post(f'/api/tasks/{tid}/reviews',json={'request_id':str(uuid4()),'result_id':r25[0]['id'],'decision':'通过'})
-            assert decision.status_code==(422 if status=='一致' else 200)
-            exported=client.get(f'/api/tasks/{tid}/export');assert exported.status_code==200
-            wb=load_workbook(BytesIO(exported.content),read_only=True,data_only=True)
-            field={rule['id']:rule['name'] for rule in load()['rules']}
-            rows=list(wb['核对差异明细'].iter_rows(values_only=True))
-            assert rows[0][:10]==('主体编码','市场主体','结算月份','颗粒度字段','颗粒度位置','当前结论','审批结论','颗粒度原值','本次核算/对照值','差额（颗粒度原值−本次核算值）')
-            # 审批通过后对外结论按最终结论展示：异常项经人工认可即视为一致。
-            expected_final = '一致'
-            expected_decision = '无需人工审批' if status=='一致' else '通过'
-            r=next(row for row in rows if row[3]==field['R07'])
-            assert r[5]==expected_final and r[6]==expected_decision
-            assert ('缺口' in r[10] if status=='依据不足' else '表内勾稽' in r[10])
-            r25=next(row for row in rows if row[3]==field['R25'])
-            assert r25[5]==expected_final and r25[6]==expected_decision
-            assert '现有可用数据' in r25[10] and D(str(r25[8]))==D('1001946.695')
-            assert (r25[9] is None)==(status=='依据不足')
-            wb.close()
-    engine.dispose()
+def test_recovery_boundaries_are_strict():
+    assert recovery(D('1.10'), D('1'), D('1'), D('2')) == 0
+    assert recovery(D('0.90'), D('1'), D('2'), D('1')) == 0
+    assert recovery(D('2'), D('1'), D('1'), D('2')) == D('0.95')
+    assert recovery(D('0'), D('1'), D('2'), D('1')) == D('0.95')
+    assert recovery(D('1.10001'), D('1'), D('1'), D('2')) == 0

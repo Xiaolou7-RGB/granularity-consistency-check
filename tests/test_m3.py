@@ -70,6 +70,6 @@ def test_month_end_comparisons_keep_scope_and_independent_evidence_separate():
         assert item['calculated'] == amount and item['status'] == status
         assert item['evidence']['evidence_level'] == 'formula_cache_comparison'
     for rule, check in [('R32','market_recalculation'),('R37','threshold'),('R38','market_allocation')]:
-        assert by[rule,check]['status'] == '依据不足'
+        assert by[rule,check]['status'] == '存在差异'
     with pytest.raises(ValueError,match='重复'):
         MonthlyComparison([monthly,monthly], c.all_aggregates, c.diagnostics).market_rows

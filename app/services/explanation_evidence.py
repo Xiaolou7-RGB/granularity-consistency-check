@@ -6,6 +6,7 @@ from zipfile import BadZipFile
 from xml.etree.ElementTree import ParseError
 
 from app.ingest.excel import Excel, value
+from app.services.result_status import machine_status, result_evidence, display_status
 
 WORKBOOKS = {'report': '待校对颗粒度表', 'load': '复核依据表', 'settlement': '规则结算表',
              'rules': '颗粒度表字段规则梳理1.xlsx'}
@@ -282,6 +283,8 @@ def quantity_price_note(locations, result, rule):
 
 
 def build_review(result, rule, files):
+    result = {**result, 'status': machine_status(result['status']),
+              'evidence': result_evidence(result['status'], result.get('evidence'))}
     if result.get('evidence',{}).get('schema')=='sheet1-v2':return build_review_v2(result,rule,files)
     evidence = result['evidence']
     with ExitStack() as stack:
@@ -293,7 +296,6 @@ def build_review(result, rule, files):
         cause = qualify_references(result.get('reason') or '', locations) or {
             '存在差异': '本项对照值或复算值与报表不同。现有证据可以定位到下列来源字段，尚未定位到导致差异的单条记录。',
             '一致': '本项对照值或复算值与报表一致。',
-            '依据不足': '现有输入不足以计算本项。请查看规则要求的取数位置。',
             '不适用': '本项落在规则规定的不适用情形。',
             '未执行': '本任务尚未执行该项检查。',
         }.get(status, status)
@@ -331,7 +333,7 @@ def build_review(result, rule, files):
                 ref = locations.describe(item['role'], item['sheet'], item['address'])
                 paragraphs.append(f'{ref}{item["purpose"]}。')
         locations.reference(evidence.get('rule_source'), '规则取数、计算说明、公式及特殊情况', 'rules', field=rule.get('name'))
-        if not steps and status == '依据不足':
+        if not steps and evidence.get('comparison_unavailable'):
             steps.append(('supply_evidence', f'为{locations.target(target)}补齐上述依据后，再重新核验。'))
         if not steps and status == '存在差异':
             source = primary_source(locations, evidence)
@@ -344,7 +346,7 @@ def build_review(result, rule, files):
         else:
             level = None
         return {
-            'status':status, 'target':target, 'rule':rule['id'], 'field':rule.get('name'),
+            'status':display_status(status), 'target':target, 'rule':rule['id'], 'field':rule.get('name'),
             'values':{'reported':result.get('reported'), 'comparison':numeric_text(result.get('calculated')) or result.get('calculated'),
                       'difference':numeric_text(result.get('difference')), 'unit':result.get('unit')},
             'cause':cause, 'paragraphs':paragraphs,
@@ -353,7 +355,7 @@ def build_review(result, rule, files):
             'record_count':evidence.get('record_count'), 'subject_count':evidence.get('subject_count'),
             'scope':'全市场' if evidence.get('selection', {}).get('scope') == 'all' else None,
             'formula':rule.get('formula'),
-            'required_source':rule.get('source') if status == '依据不足' else None,
+            'required_source':rule.get('source') if evidence.get('comparison_unavailable') else None,
         }
 
 
@@ -386,8 +388,8 @@ def build_review_v2(result,rule,files):
         paragraphs=plain_paragraphs(result,rule,WorkbookLocations(files,stack),numeric_text)
     cause=paragraphs[-1]
     steps=[f'先打开原表的{ev.get("target", "对应单元格").removeprefix("report/")}，核对填写内容，再按上面的取数和计算过程检查来源记录。']
-    return dict(status=result['status'],target=ev.get('target'),rule=rule['id'],field=rule['name'],
+    return dict(status=display_status(result['status']),target=ev.get('target'),rule=rule['id'],field=rule['name'],
                 values=dict(reported=result.get('reported'),comparison=result.get('calculated'),difference=result.get('difference'),unit=result.get('unit')),
                 cause=cause,paragraphs=paragraphs,steps=steps,step_kinds=['compare_source'],sources=source,level=level,
                 record_count=ev.get('record_count'),subject_count=ev.get('subject_count'),scope=ev.get('selection',{}).get('scope'),
-                formula=ev.get('executed_formula'),required_source=rule['source'] if result['status']=='依据不足' else None)
+                formula=ev.get('executed_formula'),required_source=rule['source'] if ev.get('comparison_unavailable') else None)

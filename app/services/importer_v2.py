@@ -1,5 +1,6 @@
 """Two-workbook ingestion. Only 汇总 and explicitly named load/Sheet1 clues are read."""
 from collections import defaultdict, Counter
+from contextlib import nullcontext
 from decimal import Decimal, localcontext
 import json
 import time
@@ -10,6 +11,7 @@ from app.ingest.excel import Excel, value, fingerprint, settlement_date, timesta
 from app.ingest.probe import workbook_report_rows, read_report_month, calendar_slots, quality
 from app.rules.catalog import check_report_headers
 from app.rules.numeric import rounded, exact_db
+from app.rules import spec_v2 as S
 from app.services.importer import encode_cells, source_number
 from app.storage.models import Task, Subject, Interval
 
@@ -17,16 +19,28 @@ D = Decimal
 PAIRS = (('G','I'),('J','L'),('AC','AE'),('AF','AH'),('AI','AK'),('AL','AN'),('AO','AQ'))
 QCOLS = tuple(q for q, _ in PAIRS)
 FCOLS = tuple(f for _, f in PAIRS)
+# 说明书第 3 页「字段计算规格」：逐点舍入顺序为 量4位、价2位、单点费用2位。
+CONST = S.CONSTANTS
 
-def recovery(qd, qr, pd, pr):
-    qd, qr = rounded(qd,4), rounded(qr,4)
-    if qd > D('1.10')*qr and pd < pr:
-        return rounded((qd-D('1.10')*qr)*D('1.05')*(pr-pd),2)
-    if qd < D('0.90')*qr and pd > pr:
-        return rounded((D('0.90')*qr-qd)*D('1.05')*(pd-pr),2)
+
+def recovery(q_da, q_rt, p_da, p_rt):
+    """日前实时偏差收益回收的单点值（说明书 S5、逻辑表 AB 列口径）。"""
+    q_da, q_rt = rounded(q_da, 4), rounded(q_rt, 4)
+    p_da, p_rt = rounded(p_da, 2) * CONST['limit_coefficient'], rounded(p_rt, 2) * CONST['limit_coefficient']
+    if q_da > CONST['da_upper'] * q_rt and p_da < p_rt:
+        return rounded((q_da - CONST['da_upper'] * q_rt) * CONST['da_multiple'] * (p_rt - p_da), 2)
+    if q_da < CONST['da_lower'] * q_rt and p_da > p_rt:
+        return rounded((CONST['da_lower'] * q_rt - q_da) * CONST['da_multiple'] * (p_da - p_rt), 2)
     return D(0)
 
+
 class Aggregate:
+    """按主体聚合负荷侧逐点明细，同时保留 S0–S6 需要的逐点指标。
+
+    合约按「电量／电费」成对取值：两侧都空白表示本月没有这笔交易，按 Excel
+    求和口径计 0；只有一侧空白属于单边缺失，该时点不参与逐点指标并留证。
+    """
+
     def __init__(self, options=None):
         self.options = options or {}
         self.sums = defaultdict(Decimal)
@@ -35,42 +49,88 @@ class Aggregate:
         self.identities = set()
         self.metrics = defaultdict(Decimal)
         self.metric_missing = defaultdict(list)
-        # 首条完整记录的输入与该时段费用，供详情说明做代入展示；不参与计算。
+        self.pair_blank = defaultdict(int)
+        self.pair_single = defaultdict(list)
+        # 首条完整记录的输入与单点结果，供详情说明做代入展示；不参与计算。
         self.samples = {}
-        self.pairs = {q:dict(valid=0, double_blank=0, single_missing=0, q=D(0), amount=D(0), examples=[],valid_examples=[]) for q,_ in PAIRS}
 
     def add(self, n, row):
         self.rows.append(n)
         self.identities.add((str(value(row,'A') or ''), str(value(row,'C') or '')))
-        for col in QCOLS+FCOLS+('Y','Z','AA','AB'):
-            if source_number(row,col): self.sums[col] += value(row,col)
-            else: self.missing[col].append(n)
-        for q,f in PAIRS:
-            p=self.pairs[q]
-            if source_number(row,q) and source_number(row,f):
-                p['valid']+=1; p['q']+=value(row,q); p['amount']+=value(row,f)
-                if len(p['valid_examples'])<10:p['valid_examples'].append([f'{q}{n}',f'{f}{n}'])
+        point = {}
+        for q, f in PAIRS:
+            q_value = value(row, q) if source_number(row, q) else None
+            f_value = value(row, f) if source_number(row, f) else None
+            if q_value is None and f_value is None:
+                self.pair_blank[q] += 1
+            elif q_value is None or f_value is None:
+                # 单边缺失：仍按 Excel 求和口径把空白侧计 0，但保留缺口证据。
+                self.pair_single[q].append(n)
+            point[q] = q_value if q_value is not None else D(0)
+            point[f] = f_value if f_value is not None else D(0)
+        for column in QCOLS + FCOLS:
+            if point[column] is not None:
+                self.sums[column] += point[column]
+        # 日前/实时电费：源列已是逐点「量×价」乘积，直接按 Excel SUM 口径加总。
+        # 源表这两列可能是公式（有缓存值），因此不套 source_number 的“非公式”要求，只认 Decimal 值。
+        for column in ('AR', 'AS'):
+            current = value(row, column)
+            if isinstance(current, D):
+                self.sums[column] += current
+        for column in ('Y', 'Z', 'AA', 'AB'):
+            current = value(row, column) if source_number(row, column) else None
+            point[column] = current
+            if current is None:
+                self.missing[column].append(n)
             else:
-                blank = all(value(row,c) is None for c in (q,f))
-                p['double_blank' if blank else 'single_missing']+=1
-                if len(p['examples'])<10:p['examples'].append([f'{q}{n}',f'{f}{n}'])
-        state=self.options.get('price_state','unknown')
-        k=D(self.options['coefficient']) if state=='unprocessed' and self.options.get('coefficient') is not None else D(1)
-        specs={'O':('Y','Z'), 'Q':('Y','AA','AB'), 'AM':('Y','AA','Z','AB'),
-               'W':QCOLS+FCOLS+('Z',), 'weighted_rt':('AA','AB'), 'rounded_da':('Y',)}
-        for metric,cols in specs.items():
-            if any(not source_number(row,c) for c in cols):
-                self.metric_missing[metric].append(n); continue
-            y=lambda c:value(row,c)
-            if metric=='O':v=rounded(rounded(y('Y'),4)*rounded(y('Z'),2)*k,2)
-            elif metric=='Q':v=rounded(rounded(rounded(y('AA'),4)-rounded(y('Y'),4),4)*rounded(y('AB'),2)*k,2)
-            elif metric=='AM':v=recovery(y('Y'),y('AA'),rounded(y('Z'),2)*k,rounded(y('AB'),2)*k)
-            elif metric=='W':v=rounded(sum((y(c) for c in FCOLS),D(0))-sum((y(c) for c in QCOLS),D(0))*rounded(y('Z'),2)*k,2)
-            elif metric=='weighted_rt':v=y('AA')*rounded(y('AB'),2)*k
-            else:v=rounded(y('Y'),4)
-            if metric in ('O','Q','W','AM') and metric not in self.samples:
-                self.samples[metric]={'row':n,'inputs':{c:str(y(c)) for c in cols},'fee':str(v),'k':str(k)}
-            self.metrics[metric]+=v
+                self.sums[column] += current
+        k = CONST['limit_coefficient']
+        if point['Y'] is not None and point['Z'] is not None:
+            q_da, p_da = rounded(point['Y'], 4), rounded(point['Z'], 2) * k
+            fee = rounded(q_da * p_da, 2)
+            self.metrics['O'] += fee
+            if 'O' not in self.samples:
+                self.samples['O'] = {'row': n, 'inputs': {'Y': str(point['Y']), 'Z': str(point['Z'])},
+                                     'fee': str(fee), 'k': str(k)}
+        else:
+            self.metric_missing['O'].append(n)
+        if point['Y'] is not None and point['AA'] is not None and point['AB'] is not None:
+            deviation = rounded(point['AA'] - point['Y'], 4)
+            fee = rounded(deviation * rounded(point['AB'], 2) * k, 2)
+            self.metrics['Q'] += fee
+            if 'Q' not in self.samples:
+                self.samples['Q'] = {'row': n,
+                                     'inputs': {'Y': str(point['Y']), 'AA': str(point['AA']), 'AB': str(point['AB'])},
+                                     'fee': str(fee), 'k': str(k)}
+        else:
+            self.metric_missing['Q'].append(n)
+        if point['Z'] is not None:
+            # 空白侧按 0 计入（Excel SUM 口径）；逐点用未舍入的日前价，月合计时再整体保留 2 位。
+            quantity = sum((point[c] for c in QCOLS if point[c] is not None), D(0))
+            amount = sum((point[c] for c in FCOLS if point[c] is not None), D(0))
+            fee = amount - quantity * point['Z'] * k
+            self.metrics['W'] += fee
+            if 'W' not in self.samples:
+                self.samples['W'] = {'row': n, 'inputs': {**{c: str(point[c]) for c in FCOLS + QCOLS},
+                                                         'Z': str(point['Z'])},
+                                     'fee': str(fee), 'k': str(k), 'price': str(point['Z'])}
+        else:
+            self.metric_missing['W'].append(n)
+        if all(point[c] is not None for c in ('Y','AA','Z','AB')):
+            fee = recovery(point['Y'], point['AA'], point['Z'], point['AB'])
+            self.metrics['AM'] += fee
+            if 'AM' not in self.samples:
+                self.samples['AM'] = {'row': n, 'inputs': {c: str(point[c]) for c in ('Y','AA','Z','AB')},
+                                      'fee': str(fee), 'k': str(k)}
+        else:
+            self.metric_missing['AM'].append(n)
+        if point['AA'] is not None and point['AB'] is not None:
+            # 实时全电量均价按最终口径用源值加权（不再逐点取整电量/电价）。
+            quantity = point['AA']
+            self.metrics['wtq'] += quantity
+            self.metrics['wt'] += quantity * point['AB'] * k
+        else:
+            self.metric_missing['wt'].append(n)
 
 def json_safe(v):
     if isinstance(v,Decimal):return str(v)
@@ -78,26 +138,32 @@ def json_safe(v):
     if isinstance(v,(list,tuple)):return [json_safe(x) for x in v]
     return v
 
-def import_task(engine, tid, paths, directory, update):
+def import_task(engine, tid, paths, directory, update, *, month=None, persist=True):
     started=time.perf_counter()
     catalog=json.loads((directory/'rules.json').read_text(encoding='utf-8'))
     options=catalog.get('conditions',{})
-    with Session(engine) as s:month=s.get(Task,tid).month
+    if month is None:
+        with Session(engine) as s:month=s.get(Task,tid).month
     subjects=[]; totals=[]; header={}
-    with Excel(paths['report']) as wb:
-        for kind,n,row in workbook_report_rows(wb):
+    with Excel(paths['report']) if 'report' in paths else nullcontext() as wb:
+        if wb is None:
+            report_rows = []
+        else:
+            report_rows = workbook_report_rows(wb)
+        for kind,n,row in report_rows:
             if kind=='header':header=row
             elif kind=='total':totals.append(n)
             elif kind in ('subject','unclassified'):
                 subjects.append(dict(task_id=tid,sheet='sheet1',row=n,code=str(value(row,'B') or ''),name=str(value(row,'C') or ''),cells=encode_cells(row,include_number_format=True)))
-    conflicts=check_report_headers(catalog['rules'],header)
+    conflicts=check_report_headers(catalog['rules'],header) if 'report' in paths else []
     if conflicts:raise ValueError('report/sheet1 字段冲突：'+str(conflicts))
     aggregates=defaultdict(lambda:Aggregate(options)); keys=defaultdict(lambda:defaultdict(list))
     months=Counter();cross=[];invalid=[];names=defaultdict(set); fingerprints={}; duplicate_conflicts=[]
     batch=[];records=0;load_header={};clues={}
     def flush():
         if batch:
-            with engine.begin() as conn:conn.execute(insert(Interval),batch)
+            if persist:
+                with engine.begin() as conn:conn.execute(insert(Interval),batch)
             batch.clear()
     with localcontext() as ctx, Excel(paths['load']) as wb:
         ctx.prec=65
@@ -130,6 +196,8 @@ def import_task(engine, tid, paths, directory, update):
             if len(batch)>=500:flush()
             if records%10000==0:update(f'load {records}')
     flush()
+    if 'report' not in paths and not records:
+        raise ValueError(f'负荷「汇总」没有 {month} 的有效记录，不能生成空白报表')
     if months and month not in months:raise ValueError(f'负荷「汇总」D 列没有 {month} 的记录，读到 {sorted(months)}')
     required={'A':'主体名称','B':'主体编码','C':'类型','D':'日期','E':'时间','Y':'日前电量','Z':'日前电价','AA':'实时电量','AB':'实时电价'}
     if any(load_header.get(c)!=v for c,v in required.items()):raise ValueError('load/汇总 字段映射不匹配：'+str(required))
@@ -144,6 +212,7 @@ def import_task(engine, tid, paths, directory, update):
                         records_by_month=dict(months),cross_month_rows=cross,duplicate_conflicts=duplicate_conflicts,invalid=invalid),
               missing_load_subjects=[{k:s[k] for k in ('row','code','name')} for s in subjects if s['code'] not in aggregates],
               parameter_clues=clues,timings={'load_report_seconds':round(time.perf_counter()-started,3)})
-    with engine.begin() as conn:conn.execute(insert(Subject),subjects)
+    if subjects and persist:
+        with engine.begin() as conn:conn.execute(insert(Subject),subjects)
     (directory/'diagnostics.json').write_text(json.dumps(diag,ensure_ascii=False,indent=2),encoding='utf-8')
-    return subjects,aggregates,{},[],None,diag
+    return subjects,aggregates,options,[],None,diag

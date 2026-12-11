@@ -89,3 +89,53 @@ class Review(Base):
     comment: Mapped[str] = mapped_column(Text)
     voucher: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Settlement(Base):
+    __tablename__ = 'settlements'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    month: Mapped[str] = mapped_column(String(7))
+    phase: Mapped[str] = mapped_column(String(30), default='load_uploaded')
+    load_name: Mapped[str] = mapped_column(String(255))
+    load_path: Mapped[str] = mapped_column(Text)
+    load_sha256: Mapped[str] = mapped_column(String(64))
+    catalog: Mapped[dict] = mapped_column(JSON)
+    implementation_version: Mapped[str] = mapped_column(String(40))
+    progress: Mapped[dict] = mapped_column(JSON, default=dict)
+    diagnostics: Mapped[dict] = mapped_column(JSON, default=dict)
+    current_task_id: Mapped[str | None] = mapped_column(ForeignKey('tasks.id'))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class GeneratedSubject(Base):
+    __tablename__ = 'generated_subjects'
+    __table_args__ = (UniqueConstraint('settlement_id', 'code'),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    settlement_id: Mapped[str] = mapped_column(ForeignKey('settlements.id'))
+    ordinal: Mapped[int] = mapped_column(Integer)
+    code: Mapped[str] = mapped_column(String(100))
+    name: Mapped[str] = mapped_column(String(200))
+    subject_type: Mapped[str] = mapped_column(String(100))
+    cells: Mapped[dict] = mapped_column(JSON)
+
+
+class SettlementRun(Base):
+    __tablename__ = 'settlement_runs'
+    __table_args__ = (UniqueConstraint('settlement_id', 'number'),)
+    task_id: Mapped[str] = mapped_column(ForeignKey('tasks.id'), primary_key=True)
+    settlement_id: Mapped[str] = mapped_column(ForeignKey('settlements.id'))
+    number: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class TypeApproval(Base):
+    """One atomic decision batch for one immutable complete calculation run."""
+    __tablename__ = 'type_approvals'
+    task_id: Mapped[str] = mapped_column(ForeignKey('settlement_runs.task_id'), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36), unique=True)
+    snapshot: Mapped[str] = mapped_column(String(64))
+    decisions: Mapped[dict] = mapped_column(JSON)
+    scope: Mapped[dict] = mapped_column(JSON)
+    operator: Mapped[str] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

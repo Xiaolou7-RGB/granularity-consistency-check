@@ -25,7 +25,7 @@ def test_r17_keeps_two_checks_and_zero():
 
 def test_missing_sources_never_pass():
     c=context();r05(c);r08(c)
-    assert all(x['status']=='依据不足' and x['calculated'] is None for x in c.output)
+    assert all(x['status']=='存在差异' and x['calculated'] is None for x in c.output)
 
 def test_table_balance_does_not_require_missing_subject_source():
     c=context();c.a=None;r10(c)
@@ -35,7 +35,7 @@ def test_missing_point_blocks_fee_revision():
     c=context();c.diagnostics['load']['quality_failures']['0001']={'missing':[('2026-10-01','00:30')]}
     r15(c)
     assert len(c.output)==2
-    assert all(x['status']=='依据不足' for x in c.output)
+    assert all(x['status']=='存在差异' for x in c.output)
 
 def test_source_formula_cache_is_only_a_separate_fee_comparison():
     a=Aggregate();data=row(A='x',C='售电公司',Y='1',Z='1',AA='1',AB='1',AR='1',AS='0')

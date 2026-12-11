@@ -7,19 +7,19 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 from app.services.jobs import create_task, enqueue
-from app.storage.models import Task, SourceFile, Subject, Interval, Result, Review
+from app.storage.models import Task, SourceFile, Subject, Interval, Result, Review, SettlementRun, TypeApproval
 from app.services.workbench import Scope, STATES, grid_page, overview, task_catalog
-from app.services.approvals import approval_state, REQUIRED_STATUSES
-from app.services.result_status import STATUSES, display_status, final_status, status_sources, verification_method
+from app.services.approvals import approval_state, REVIEWABLE_STATUSES
+from app.services.result_status import STATUSES, display_status, final_status, status_sources, verification_method, machine_status, result_evidence, normalized_coverage
 from app.config import settings
 from fastapi.responses import FileResponse, StreamingResponse
 
 router=APIRouter(prefix='/api')
 
-# The workbook offered for download is the 核对前参数及分步算法 edition; the rules
-# actually applied at runtime still come from the packaged Sheet1 catalogue.
-RULE_DOWNLOAD = Path(__file__).with_name('rules') / '颗粒度表字段规则梳理_核对前参数及分步算法版2026-1207.xlsx'
-RULE_DOWNLOAD_SHEET = '字段规则'
+# The workbook offered for download is the v2 development spec, which is also the
+# authority for the calculation now applied at runtime.
+RULE_DOWNLOAD = Path(__file__).with_name('rules') / '颗粒度表计算规则_开发说明书_v2.xlsx'
+RULE_DOWNLOAD_SHEET = '3_字段计算规格'
 
 @router.get('/rules/download')
 def download_rules():
@@ -102,11 +102,16 @@ def task_or_404(s,tid):
     return t
 
 def dump(model):
-    return {col.name:str(getattr(model,col.name)) if isinstance(getattr(model,col.name),Decimal) else getattr(model,col.name) for col in model.__table__.columns}
+    data = {col.name:str(getattr(model,col.name)) if isinstance(getattr(model,col.name),Decimal) else getattr(model,col.name) for col in model.__table__.columns}
+    if isinstance(model, Task):
+        data['coverage'] = normalized_coverage(model.coverage)
+    return data
 
 
 def dump_result(result):
-    return {**dump(result), 'display_status': display_status(result.status),
+    return {**dump(result), 'status': machine_status(result.status),
+            'evidence': result_evidence(result.status, result.evidence),
+            'display_status': display_status(result.status),
             'verification_method': verification_method(result.check_type, result.evidence),
             'difference':result.evidence.get('difference_text',str(result.difference) if result.difference is not None else None),
             'level':result.evidence.get('level'), 'candidate':result.evidence.get('candidate')}
@@ -123,7 +128,7 @@ def upload(request: Request, month: str = Form(...), report: UploadFile = File(.
 @router.get('/tasks')
 def tasks(request:Request):
     with Session(request.app.state.engine) as s:
-        return [dump(t) for t in s.scalars(select(Task).order_by(Task.created_at.desc()).limit(50))]
+        return [dump(t) for t in s.scalars(select(Task).where(Task.id.not_in(select(SettlementRun.task_id))).order_by(Task.created_at.desc()).limit(50))]
 
 @router.get('/tasks/{tid}')
 def get_task(tid:str,request:Request,include_diagnostics:bool=True):
@@ -156,10 +161,12 @@ def subjects(tid:str,request:Request,offset:int=Query(0,ge=0),limit:int=Query(20
             if status: matching=matching.where(Result.status.in_(status_sources(status)))
             query=query.where(Subject.row.in_(matching))
         records=s.scalars(query.order_by(Subject.row).offset(offset).limit(limit)).all()
-        return {'items':[dump(x) for x in records], 'total':s.scalar(select(func.count()).select_from(query.subquery())), 'coverage':t.coverage}
+        return {'items':[dump(x) for x in records], 'total':s.scalar(select(func.count()).select_from(query.subquery())), 'coverage':normalized_coverage(t.coverage)}
 
 @router.get('/tasks/{tid}/results')
 def results(tid:str,request:Request,offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),code:str='',rule:str='',status:str='',row:int|None=None,sheet:str=''):
+    if status and status not in (*STATUSES, *STATES):
+        raise HTTPException(422, '未知的核验结论')
     with Session(request.app.state.engine) as s:
         t=task_or_404(s,tid)
         if t.phase!='completed': raise HTTPException(409,'结果尚未完整提交')
@@ -185,6 +192,11 @@ def detail(tid:str,rid:int,request:Request,include_review:bool=False,include_alg
         reviews = s.scalars(select(Review).where(Review.task_id==tid, Review.result_id==rid).order_by(Review.id)).all()
         data = {'result':dump_result(r),'rule':next(x for x in rules['rules'] if x['id']==r.rule_id),
                 'reviews':[dump(v) for v in reviews], 'approval':approval_state(r.status, reviews)}
+        batch = s.get(TypeApproval,tid)
+        if batch:
+            subject = s.scalar(select(Subject).where(Subject.task_id==tid,Subject.sheet==r.sheet,Subject.row==r.row))
+            data['type_approval'] = dump(batch)
+            data['approval'] = batch.decisions.get(subject.cells.get('D',{}).get('value'),data['approval']) if subject else data['approval']
         decision = data['approval'] if data['approval'] in ('通过', '不通过') else None
         data['result']['final_status'] = final_status(r.status, decision)
         files = result_files(s, tid) if include_review else None
@@ -193,7 +205,9 @@ def detail(tid:str,rid:int,request:Request,include_review:bool=False,include_alg
         data['paragraphs'] = build_review(data['result'], data['rule'], files)['paragraphs']
     if include_review or include_algorithm:
         from app.services.algorithm_reference import algorithm_reference
+        from app.services.spec_source import citation
         data['algorithm_reference'] = algorithm_reference(data['rule'])
+        data['source_ref'] = citation(data['rule'])
     return data
 
 @router.post('/tasks/{tid}/results/{rid}/explain')
@@ -273,6 +287,19 @@ def get_subject_approvals(tid: str, request: Request, sheet: str, row: int = Que
             raise HTTPException(409, str(exc)) from exc
 
 
+@router.get('/tasks/{tid}/type-approvals')
+def get_type_approvals(tid: str, request: Request, subject_type: str = Query(min_length=1)):
+    """按主体类型（售电公司/批发用户…）取本类型全部待审批项，供分类型批量审批。"""
+    from app.services.batch_approvals import type_items
+    with Session(request.app.state.engine) as session:
+        if task_or_404(session, tid).phase != 'completed':
+            raise HTTPException(409, '任务尚未完成，不能审批')
+        try:
+            return type_items(session, tid, subject_type, task_catalog(tid))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+
 @router.post('/tasks/{tid}/reviews/batch')
 def save_review_batch(tid: str, body: BatchReviewInput, request: Request):
     from app.services.batch_approvals import save_batch
@@ -280,6 +307,7 @@ def save_review_batch(tid: str, body: BatchReviewInput, request: Request):
         task = session.scalar(select(Task).where(Task.id == tid).with_for_update())
         if not task:
             raise HTTPException(404, '任务不存在')
+        if session.get(SettlementRun, tid): raise HTTPException(409, '五步任务请使用类型整体审批')
         if task.phase != 'completed':
             raise HTTPException(409, '任务尚未完成，不能审批')
         try:
@@ -292,6 +320,7 @@ def save_review(tid:str,body:ReviewInput,request:Request):
     with Session(request.app.state.engine) as s,s.begin():
         t=s.scalar(select(Task).where(Task.id==tid).with_for_update())
         if not t: raise HTTPException(404,'任务不存在')
+        if s.get(SettlementRun, tid): raise HTTPException(409, '五步任务请使用类型整体审批')
         r=s.get(Result,body.result_id)
         if not r or r.task_id!=tid: raise HTTPException(404,'结果不属于该任务')
         existing=s.scalar(select(Review).where(Review.task_id==tid,Review.request_id==str(body.request_id)))
@@ -301,7 +330,7 @@ def save_review(tid:str,body:ReviewInput,request:Request):
             return dump(existing)
         if t.phase != 'completed':
             raise HTTPException(409, '任务尚未完成，不能审批')
-        if r.status not in REQUIRED_STATUSES:
+        if r.status not in REVIEWABLE_STATUSES:
             raise HTTPException(422, '此子检查无需人工审批')
         if body.voucher:
             required=('number','month','rules')

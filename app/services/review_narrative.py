@@ -4,6 +4,7 @@ import re
 
 from app.ingest.excel import value
 from app.services.importer_v2 import PAIRS, QCOLS, FCOLS
+from app.services.result_status import machine_status, result_evidence
 
 
 SOURCE_FIELDS = {
@@ -17,7 +18,8 @@ LOAD_FIELDS = {'G':'年度合约电量','I':'年度合约电费','J':'月度合�
                'AC':'日滚买入电量','AE':'日滚买入电费','AF':'日滚卖出电量','AH':'日滚卖出电费',
                'AI':'省内绿电电量','AK':'省内绿电电费','AL':'年度省间绿电电量','AN':'年度省间绿电电费',
                'AO':'月度省间绿电电量','AQ':'月度省间绿电电费',
-               'Y':'日前电量','Z':'日前电价','AA':'实时电量','AB':'实时电价'}
+               'Y':'日前电量','Z':'日前电价','AA':'实时电量','AB':'实时电价',
+               'AR':'日前电费','AS':'实时电费'}
 INDEPENDENT_METHODS = {
     'B':'核对复核依据表中能否找到这个主体编码',
     'C':'把复核依据表中的主体名称与原表名称对照',
@@ -38,12 +40,12 @@ INDEPENDENT_METHODS = {
     'AQ':'把年度和月度的省间绿电合同电量加起来',
     'AT':'把省内绿电合同电量加起来',
     'X':'把规定范围内省内年度、月度和月内（日滚）非绿电合约的成交金额加起来，除以相同范围的合同电量；同时要保证量和金额都没有漏项或重复',
-    'O':'先把每个时段的日前电量保留四位小数、日前电价保留两位小数并乘价格处理系数，两者相乘得到该时段电费并保留两位小数；把各时段电费相加，合计再保留两位小数',
+    'O':'把负荷侧「汇总」AR 列（日前电费）按主体、月份直接加总，不做逐点舍入，合计保留两位小数',
     'Q':'先把每个时段的实时电量和日前电量各保留四位小数，相减得到偏差电量并保留四位小数，再乘保留两位小数并乘价格处理系数后的实时电价，得到该时段电费并保留两位小数；把各时段电费相加汇总到月，合计再保留两位小数',
-    'W':'逐时段把各合同项目的成交电费加起来，再减去各合同项目电量之和乘以保留两位小数并乘价格处理系数后的日前电价，得到该时段差价电费并保留两位小数；把各时段金额相加，合计再保留两位小数',
+    'W':'逐时段把各合同项目的成交电费合计减去各合同项目电量合计乘该点日前价（用原值，不取整），单点不取整；全部时点求和后整体保留两位小数',
     'AM':'逐时段把日前电量和实时电量各保留四位小数、日前电价和实时电价各保留两位小数并乘价格处理系数后判断：日前电量超过实时电量1.1倍且日前电价更低时，用超出1.1倍的电量乘1.05的回收倍数，再乘实时电价高出日前电价的差额，得到该时段回收费用；日前电量低于实时电量0.9倍且日前电价更高时，用不足0.9倍的电量乘1.05的回收倍数，再乘日前电价高出实时电价的差额；其余时段回收费用为0。各时段费用保留两位小数后汇总到月',
     'AC':'读取本月已确认的月度参考价，与原表比较',
-    'AD':'把全侧日前电费和实时偏差电费相加，再乘现货权重10%，保留两位小数',
+    'AD':'把全侧日前电费与实时电费相加，除以全侧实时电量得到现货参考价（全精度），再乘全侧实时电量和现货权重10%，保留两位小数',
     'AE':'用全侧电量乘以年度参考价的60%与月度参考价的30%之和，保留两位小数',
     'AF':'把全侧日前电费、实时偏差电费和合约差价电费加起来',
     'AG':'把整体现货电量电费与整体合约电量电费相加，再减去日前实时合约费用，得到调节资金',
@@ -209,6 +211,14 @@ class Narrative:
 
     def method(self):
         col=self.rule['column'];check=self.result.get('check_type','')
+        # 约定不核算的列（如属性）不再叙述取数与比对方法。
+        if self.ev.get('not_checked'):
+            return ''
+        # 继承列不做独立复算：能勾稽的说明用报表内部关系，其余说明直接取原值。
+        if check=='inherited':
+            if self.ev.get('level')=='表内勾稽':
+                return f"这项按报表内部勾稽关系复算：{self.ev.get('relation','')}。"
+            return '这项在说明书 v2 中属于继承字段：直接取颗粒度表同名列的原值，本系统不做独立复算。'
         if check=='structure_identity' or col=='E' and self.ev.get('level')!='独立复算':
             text='按主体编码找到同一主体的记录，逐一对照名称、类型、属性和结算月份是否前后一致；这项是内容核对，不做电量或电费计算'
         elif check=='structure_sequence':text='检查序号有没有重复、有没有缺号，以及是否从1开始连续排列'
@@ -216,13 +226,20 @@ class Narrative:
         elif check=='adjustment_format':text='检查本格能否读取为数字，包括零和负数'
         elif check=='price_clue':text='用本项电费除以对应电量，得到一个供排查的单价'
         elif check=='allocation_diagnostic':text='把相关主体的分配结果相加，再与待分配的总额比较，查看是否留有差额'
+        elif col=='K' and self.ev.get('price_fallback'):
+            text=(f'本户实时电量合计为0，本次使用全市场实时加权均价'
+                  f'{self.display(self.ev["weighted_price"])} 元/MWh，'
+                  '用本行实际用电量减日清电量，再乘该均价并保留两位小数')
+        elif self.ev.get('schema')=='sheet1-v2' and self.rule.get('calculation'):
+            # 说明书 v2 任务优先用规则快照里的计算说明，避免沿用旧口径文案。
+            text=self.rule['calculation']
         elif col in ('AL','AN','AP'):text='把对应项目各主体的回收费加总成资金池，再乘本主体的返还比例（本主体日清电量除以全侧主体的日清电量合计），保留两位小数后取负数'
         elif col in ('BO','BP','BQ'):text='把调整电费、日前电费、实时偏差电费、合约差价电费，以及回收、返还和调节的11项带符号金额相加，合计保留两位小数'
         else:
             independent=check in ('independent','available_value_comparison')
             text=(INDEPENDENT_METHODS if independent else REPORT_METHODS).get(col)
             if not text:return ''
-        return ('这项本来要' if self.result['status']=='依据不足' and self.result.get('calculated') is None else '核对时，')+text+'。'
+        return ('这项本来要' if self.ev.get('comparison_unavailable') else '核对时，')+text.rstrip('。')+'。'
 
     def substitution(self):
         expr=_ARITHMETIC.get(self.rule['column'])
@@ -280,8 +297,22 @@ class Narrative:
                 f'{tail}同样算出的电费相加，合计保留两位小数，得到比对值 {self.display(self.result["calculated"])}{unit}。')
 
     def outcome(self):
-        status=self.result['status'];original=self.display(self.result.get('reported'));calculated=self.result.get('calculated')
+        status=machine_status(self.result['status']);original=self.display(self.result.get('reported'));calculated=self.result.get('calculated')
+        check=self.result.get('check_type','')
         unit=' '+self.result['unit'] if self.result.get('unit') else ''
+        if check=='inherited' and calculated is None and self.ev.get('blank'):
+            return (f'原表该格为空白，按本月无该项处理，因此本项结果为“一致”；'
+                    '本系统未做独立复算，如需验证请补上传对应台账。')
+        if self.ev.get('not_checked'):
+            return (f'本项按约定不核算：{self.ev.get("note", "")}。'
+                    '原表显示的属性值仅作展示，不参与一致/不一致判定，因此本项结论记为“一致”。')
+        if self.ev.get('blank_report'):
+            text = f'原表该格为空白，按本月无该项处理，本项不参与核验，结论记为“一致”。'
+            if self.ev.get('computed_but_blank'):
+                text += f'本次核算的参考值为{self.display(self.ev["computed_but_blank"])}{unit}，未与原表比对。'
+            return text
+        if result_evidence(self.result['status'], self.ev).get('comparison_unavailable'):
+            return '上述输入缺失或无法参与计算，本项未得到可比较的核算结果，结论记为“不一致”；具体原因见上文，未生成差额。'
         if calculated is not None and status in ('一致','存在差异'):
             text=f'得到的比对值是{self.display(calculated)}{unit}，原表是{original}{unit}。'
             delta=self.number(self.ev.get('difference_text',self.result.get('difference')))
@@ -292,10 +323,7 @@ class Narrative:
             return text+'本项结果为“不一致”。'
         if status=='一致':return '上述内容检查已完成，所检查的内容符合要求，本项结果为“一致”。'
         if status=='存在差异':return '上述内容检查发现了不符合要求的情况，本项结果为“不一致”。'
-        if calculated is not None:return f'虽然已算出比对值{self.display(calculated)}{unit}，但原表内容不能参与比较，因此本项结果为“依据不足”。'
-        if self.ev.get('candidate') is not None:return f'这次算出的排查参考数是{self.display(self.ev["candidate"])}；它不能直接与本格原值比较，因此本项仍显示“依据不足”。'
-        if self.rule['column']=='E':return '这次没有取得可核对的属性值，没法判断属性是否一致，因此显示“依据不足”。'
-        return '由于上述内容缺失或无法计算，这次没有得到可与原表比较的结果，本项显示“依据不足”。'
+        return '本项未得到可与原表比较的核算结果，结论记为“不一致”，请核对输入后重新核验。'
 
 
 def plain_paragraphs(result, rule, locations, number):

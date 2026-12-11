@@ -7,7 +7,7 @@ from app.rules.monthly_comparison import MonthlyComparison
 from app.ingest.excel import settlement_date
 import re
 
-PASS, DIFF, MISSING, NA, NOT_RUN = '一致','存在差异','依据不足','不适用','未执行'
+PASS, DIFF, NA, NOT_RUN = '一致','存在差异','不适用','未执行'
 M2_RULES = {'R02','R05','R08','R09','R10','R14','R15','R17'}
 
 def cell_value(cells,col):
@@ -46,16 +46,18 @@ class Context:
                     if not isinstance(original,Decimal): raise ValueError('目标格不是数值')
                     diff=exact_db(calculated-original)
                 status=PASS if original==calculated else DIFF
-            except ValueError as e: status=MISSING; reason=str(e)
+            except ValueError as e: status=DIFF; reason=str(e)
         ev=self.evidence(rule,cols)
         if evidence: ev.update(evidence)
+        if status == DIFF and reason and diff is None:
+            ev['comparison_unavailable'] = True
         original_numeric=None
         if self.s['cells'].get(r['column'],{}).get('kind')=='n' and reported is not None:original_numeric=exact_db(reported)
         self.output.append(dict(task_id=self.task_id,sheet='sheet1',row=self.s['row'],column=r['column'],code=self.s['code'],rule_id=rule,
                                 check_type=check,reported=str(reported) if reported is not None else None,
                                 calculated=str(calculated) if calculated is not None else None,reported_numeric=original_numeric,calculated_numeric=exact_db(calculated) if isinstance(calculated,Decimal) else None,difference=diff,unit=unit,status=status,reason=reason,evidence=ev))
 
-    def missing(self,rule,reason,check='required_source',**kwargs): self.result(rule,check,status=MISSING,reason=reason,**kwargs)
+    def missing(self,rule,reason,check='required_source',**kwargs): self.result(rule,check,status=DIFF,reason=reason,**kwargs)
     def n(self,c): return numeric(self.s['cells'],c)
     def v(self,c): return cell_value(self.s['cells'],c)
     def param(self,sheet,row,visited=None):
@@ -138,7 +140,7 @@ def calculate(task_id,subjects,aggregates,parameters,monthly,logic,diagnostics,s
         by_cell.setdefault(key,[]).append(r['status'])
     statuses=Counter()
     for children in by_cell.values():
-        statuses[DIFF if DIFF in children else MISSING if MISSING in children else NOT_RUN if NOT_RUN in children else PASS if all(x==PASS for x in children) else NA if all(x in (PASS,NA) for x in children) else MISSING]+=1
+        statuses[DIFF if DIFF in children else NOT_RUN if NOT_RUN in children else PASS if all(x==PASS for x in children) else NA if all(x in (PASS,NA) for x in children) else DIFF]+=1
     coverage={'stage':stage,'enabled_rules':len(M2_RULES if stage=='M2' else REGISTRY),'catalog_rules':72,'subject_count':len(subjects),'cell_count':len(by_cell),'subcheck_count':len(results),'cell_statuses':dict(statuses),'subcheck_statuses':dict(Counter(r['status'] for r in results))}
     return results,coverage
 

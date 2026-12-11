@@ -31,5 +31,5 @@ def test_a14_mysql_migration_and_decimal_persistence():
         assert s.query(Interval).filter_by(task_id=tid).one().q_da == amount
         assert s.query(Result).filter_by(task_id=tid).one().difference == amount
         assert s.query(Review).filter_by(task_id=tid).one().comment == 'test'
-        assert s.scalar(text('SELECT version_num FROM alembic_version')) == '0002'
+        assert s.scalar(text('SELECT version_num FROM alembic_version')) == '0003'
     engine.dispose()

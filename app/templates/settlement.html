@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>负荷侧智能结算</title>
+  <link rel="stylesheet" href="/static/settlements.css?v={{ asset_versions['settlements.css'] }}">
+  <script defer src="/static/settlements.js?v={{ asset_versions['settlements.js'] }}"></script>
+</head>
+<body>
+<main>
+  <header class="page-header">
+    <div><nav class="breadcrumb" aria-label="当前位置">新一代电力交易平台 <span>/</span> 智能结算</nav><h1>负荷侧智能结算</h1></div>
+    <div class="header-context">
+      <label class="month-control">结算月份 <input type="month" id="month" form="prepare" required></label>
+      <span id="workflowState">生成报表 · 核对</span>
+    </div>
+  </header>
+  <div class="workspace-bar">
+    <span class="workspace-tab">月度结算 <span>（生成 + 核对）</span></span>
+    <details id="taskMenu" class="task-menu">
+      <summary>历史结算 <span aria-hidden="true">⌄</span></summary>
+      <div class="history">
+        <label for="history">选择历史任务</label>
+        <select id="history"><option value="">新建结算任务</option></select>
+        <div class="history-actions"><button id="refresh">刷新</button><button id="new">新建任务</button></div>
+        <a href="/legacy">查看旧版两表任务 ↗</a>
+      </div>
+    </details>
+  </div>
+  <nav id="steps" class="steps" aria-label="结算步骤">
+    {% for title in ['准备数据','生成报表','核对','分类审批','完成'] %}
+    <button data-step="{{ loop.index }}" {{ 'aria-current=step' if loop.first else '' }}><b>{{ loop.index }}</b><span>{{ title }}</span></button>
+    {% endfor %}
+  </nav>
+  <div id="error" class="error" role="alert" hidden></div>
+
+  <section id="stage1" class="panel prepare-panel">
+    <div class="heading"><div><span class="eyebrow">第 1 步</span><h2>准备结算数据</h2></div><span class="tag">1 个文件必传</span></div>
+    <form id="prepare">
+      <div class="prepare-layout">
+        <div class="data-column">
+          <div class="upload-card" id="loadCard">
+            <span class="file-icon" aria-hidden="true">XLS</span>
+            <div class="upload-content">
+              <div class="file-heading"><label for="load" id="loadLabel">负荷侧基础数据导出</label><span class="required-tag">必需</span></div>
+              <p id="loadMeta" class="file-meta">上传包含「汇总」页签的 .xlsx 工作簿</p>
+              <input type="file" id="load" class="file-input" accept=".xlsx" required aria-labelledby="loadLabel" aria-describedby="loadMeta">
+            </div>
+            <span id="loadState" class="file-state">待上传</span>
+          </div>
+          <div class="flow-note"><span class="note-icon" aria-hidden="true">i</span><p>先生成负荷表可计算的字段，颗粒度报表在第 3 步上传核对。</p></div>
+          <div id="progress" class="progress-note" role="status" hidden></div>
+          <button type="button" id="retry" hidden>从负荷快照重试</button>
+        </div>
+        <aside class="price-column" aria-label="结算参考价">
+          <label class="price-field" for="annual">年度参考价（元/MWh）<input type="number" id="annual" value="344.845" min="0.001" step="any" required></label>
+          <label class="price-field" for="monthly">月度参考价（元/MWh）<input type="number" id="monthly" value="397.575" min="0.001" step="any" required></label>
+          <div class="price-field"><span>现货参考价（元/MWh）</span><output id="spot" class="readonly-price">待生成</output></div>
+          <div class="price-summary"><span>配置项只有 2 个</span><span>现货价由系统自算</span></div>
+          <p class="price-note">参考价随任务保存。现货参考价在生成后展示，无需手动填写。</p>
+        </aside>
+      </div>
+      <div class="footer"><a class="subtle-link" href="/api/rules/download">查看计算规则 ↗</a><button class="primary arrow-button" id="generate" aria-label="生成报表">生成报表</button></div>
+    </form>
+  </section>
+
+  <section id="stage2" class="panel" hidden>
+    <div class="heading"><div><span class="eyebrow">第 2 步</span><h2>最小颗粒度结算报表</h2><p>当前为单负荷生成结果，缺少报表来源的字段暂留空。</p></div><span class="tag">单负荷生成</span></div>
+    <div id="generatedStats" class="stats"></div>
+    <div class="toolbar"><div class="filter-group"><input id="generatedSearch" type="search" placeholder="搜索主体名称或编码" aria-label="搜索生成主体"><select id="generatedType" aria-label="生成主体类型"><option value="">全部类型</option><option>批发用户</option><option>售电公司</option><option>未分类</option></select></div><span id="generatedScope" class="scope-caption"></span></div>
+    <div id="generatedGrid" class="wide-grid" tabindex="0" role="region" aria-label="72列单负荷生成报表"></div><div id="generatedPager" class="pager"></div>
+    <div class="footer"><button data-go="1">返回准备数据</button><div><a id="generatedExport" class="button" download>导出生成报表</a><button class="primary arrow-button" data-go="3" aria-label="下一步：核对">下一步：核对</button></div></div>
+  </section>
+
+  <section id="stage3" class="panel" hidden>
+    <div class="heading"><div><span class="eyebrow">第 3 步</span><h2>结算报表核对</h2><p id="checkSummary">上传颗粒度报表，结合原负荷数据完整核对。</p></div><span class="tag">原值 − 核算值</span></div>
+    <details id="reportUpload" class="report-upload" open>
+      <summary>上传／重新上传最小颗粒度报表</summary>
+      <form id="reportForm">
+        <div class="upload-card" id="reportCard"><span class="file-icon" aria-hidden="true">XLS</span><div class="upload-content"><div class="file-heading"><label for="report" id="reportLabel">最小颗粒度结算报表</label><span class="required-tag">核对必需</span></div><p id="reportMeta" class="file-meta">上传真实报表，与已保存的负荷数据重新完整核算</p><input id="report" class="file-input" type="file" accept=".xlsx" required aria-labelledby="reportLabel" aria-describedby="reportMeta"></div></div>
+        <div class="report-actions"><button class="primary" id="checkButton">上传并重新核对</button></div>
+      </form>
+    </details>
+    <p id="checking" class="checking-note" role="status"></p>
+    <div id="checkResults" hidden>
+      <div class="check-topbar"><label class="run-control">核对轮次 <select id="run"></select></label><a id="checkExport" class="button" download>导出全部核对报告</a></div>
+      <nav id="tabs" class="tabs" aria-label="核对视图"><button data-view="totals" aria-selected="true">合计数</button><button data-view="fields">逐字段</button><button data-view="subjects">逐主体</button></nav>
+      <div class="toolbar"><div class="filter-group"><select id="checkType" aria-label="按主体类型筛选"><option value="">全部类型</option><option>批发用户</option><option>售电公司</option></select><div id="subjectFilters" class="sub-filters" hidden><input id="checkSearch" type="search" placeholder="搜索主体名称或编码" aria-label="搜索核对主体"><span id="subjectOnly" class="tag" hidden>仅显示不一致</span></div><input id="fieldSearch" type="search" placeholder="搜索字段名称或列号" aria-label="搜索字段"><span id="fieldScope" class="scope-caption"></span></div><span id="columnScope" class="scope-caption"></span><button id="clearColumn" class="text-button" hidden>清除字段筛选</button></div>
+      <p id="totalsHint" class="totals-hint" hidden>差额 = 报表值 − 核算值。判定对应当前合计，逐户差异可查看明细。</p>
+      <div id="fieldTools" class="field-tools" hidden>
+        <div class="field-filter-bar"><div id="fieldFilters" class="field-filters" aria-label="字段筛选"></div><span id="fieldCount" class="scope-caption"></span></div>
+        <p class="field-help">展示 G–BT 共 <span id="fieldTotal">66</span> 个字段，A–F 文字字段已隐藏。合理差异上限按提供的字段级清单展示。公式中的“负荷”指负荷侧「汇总」，“报表”指上传颗粒度表；Σ 默认按本户当月汇总，全市场项会明确标注。</p>
+      </div>
+      <div id="checkGrid" class="wide-grid" tabindex="0" role="region" aria-label="核对结果"></div>
+      <div id="subjectFooter" class="subject-footer" hidden><p>大字为核算值，小字为差额（原报表值 − 核算值）；点击差异格查看说明。仅展示不一致项，一致格留空。</p><span id="subjectCount"></span></div>
+      <div id="checkPager" class="pager"></div>
+      <div class="supporting-details"><details class="source-details"><summary>数据来源与结算参数</summary><p id="checkMeta"></p><p id="checkScope"></p></details><details id="subjectSetDetails" class="source-details"><summary id="subjectSetSummary">主体范围说明</summary><p id="subjectSets"></p></details></div>
+    </div>
+    <div class="footer"><button data-go="2">返回生成报表</button><button class="primary arrow-button" id="toApproval" aria-label="进入分类审批">进入分类审批</button></div>
+  </section>
+
+  <section id="stage4" class="panel" hidden>
+    <div class="heading"><div><span class="eyebrow">第 4 步</span><h2>分类审批</h2><p id="approvalMeta"></p></div><span class="tag">每类一个整体决定</span></div>
+    <div id="approvalIssues" class="error" hidden></div><div id="approvalCards" class="approval-cards"></div>
+    <p class="approval-note">通过即认可上传报表值，原机器结论及计算依据仍可查看。</p>
+    <div class="footer"><button data-go="3">返回核对</button><button class="primary" id="submitApproval">提交审批</button></div>
+  </section>
+  <section id="stage5" class="panel completion" hidden>
+    <div class="done-icon" aria-hidden="true">✓</div><span class="eyebrow">第 5 步</span><h2 id="doneTitle"></h2><p id="doneHint"></p><div id="doneRecords"></div><div class="footer done-footer"><a id="doneDownload" class="button done-download" download>下载核对报告</a><button id="restart">重新开始</button><button data-go="3">再看核对结果</button><button id="dataUpdate" class="primary arrow-button">进入数据更新与重算</button></div>
+  </section>
+  <dialog id="detail" aria-labelledby="detailTitle"><div class="dialog-header"><h2 id="detailTitle">数值详情</h2><button id="closeDetail">关闭</button></div><div id="detailBody"></div></dialog>
+  <dialog id="confirm" aria-labelledby="confirmTitle"><h2 id="confirmTitle">确认提交审批</h2><p id="confirmText"></p><p class="muted">决定将保存到当前核对轮次。</p><div class="footer"><button id="cancelConfirm">返回修改</button><button id="confirmSubmit" class="primary">确认提交</button></div></dialog>
+</main>
+</body>
+</html>

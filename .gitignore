@@ -3,6 +3,7 @@
 /.env
 /data/
 /reports/
+/.artifacts/
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -13,6 +14,7 @@ __pycache__/
 /_*.py
 /_*.json
 /_*.txt
+/tools/_*.py
 /build_report.py
 /verify_o_tmp.py
 /.dcol.txt

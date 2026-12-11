@@ -1,0 +1,67 @@
+"""Exports have distinct names and preserve stored numeric strings and blanks."""
+from uuid import uuid4
+import json
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from sqlalchemy import select
+from app.config import settings
+from app.storage.models import GeneratedSubject, TypeApproval
+from app.services import settlements as service
+from app.services.exporter import append_text, excel_number
+
+
+def sheet(wb, name, headers, rows):
+    ws = wb.create_sheet(name); append_text(ws, headers)
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color='FFFFFF'); cell.fill = PatternFill('solid', fgColor='2458A6')
+    for row in rows: append_text(ws, row)
+    ws.freeze_panes = 'C2'; ws.auto_filter.ref = ws.dimensions
+    for column in ws.columns:
+        ws.column_dimensions[column[0].column_letter].width = min(60, max(18, len(str(column[0].value))*2))
+    return ws
+
+
+def export(session, item, kind, run=None):
+    wb = Workbook(); wb.remove(wb.active)
+    month = item.month
+    if kind == 'generated':
+        rows = session.scalars(select(GeneratedSubject).where(GeneratedSubject.settlement_id == item.id).order_by(GeneratedSubject.ordinal)).all()
+        if not rows: raise service.Conflict('生成结果尚未完成')
+        columns = item.catalog['rules']
+        ws = sheet(wb, '单负荷生成报表', [r['name'] + ('（'+r['unit']+'）' if r['unit'] else '') for r in columns], [])
+        for row in rows:
+            # Typed numeric values where Excel supports them exactly; identifier codes always text.
+            ws.append([row.cells[r['column']]['value_text'] if r['column'] in ('B','C','D','E','F') else excel_number(row.cells[r['column']]['value_text']) for r in columns])
+        for row in ws.iter_rows(min_row=2):
+            for i, cell in enumerate(row):
+                cell.number_format = rows[0].cells[columns[i]['column']]['display_format']['excel'] if i >= 6 else '@' if i in (1,2,3,4,5) else '0'
+                if isinstance(cell.value, str): cell.data_type = 's'
+        sheet(wb, '字段可用性', ['主体编码','主体','列','单位','可用性','原因','缺少输入','来源证据','公式','规则版本'],
+              ([r.code,r.name,c['column'],c['unit'],c['availability'],c['reason'],'、'.join(c['dependencies']),
+                json.dumps(c['evidence'],ensure_ascii=False),c['formula'],c['rule_version']] for r in rows for c in r.cells.values()))
+        ws.freeze_panes = 'D2'; ws.auto_filter.ref = ws.dimensions
+        label = '单负荷生成报表'
+    elif kind == 'checks':
+        data = service.views(session, item, run)
+        for title, records in [('合计数', data['totals']), ('逐字段', data['fields'])]:
+            sheet(wb, title, ['列','指标','单位','聚合方式','原值','核算值','差额（原值−核算值）','汇总结论','主体数','可比主体','不一致主体','最大绝对差','完整性说明','取数方式'],
+                  ([r['column'],r['name'],r['unit'],r['aggregation'],r['reported'],r['calculated'],r['difference'],r['conclusion'],r['subjects'],r['comparable_subjects'],r['different_subjects'],r['max_absolute_difference'],r['reason'],'、'.join(r['methods'])] for r in records))
+        sheet(wb, '逐主体', ['编码','名称','类型','原表行','一致项','不一致项'],
+              ([s['code'],s['name'],s['subject_type'],s['row'],s['consistent'],s['inconsistent']] for s in data['subjects']))
+        sheet(wb, '逐项明细', ['编码','主体','类型','位置','列','原值','核算值','差额（原值−核算值）','机器结论','原因','取数方式','证据'],
+              ([s['code'],s['name'],s['subject_type'],f"{r['sheet']}!{r['column']}{r['row']}",r['column'],r['reported'],r['calculated'],r['difference'],r['display_status'],r['reason'],r['verification_method'],json.dumps(r['evidence'],ensure_ascii=False)] for s in data['subjects'] for r in s['results']))
+        sheet(wb, '版本与范围', ['月份','轮次','核对任务','范围','仅报表主体','仅负荷主体'],
+              [[month,data['run'],data['task_id'],'全任务','、'.join(data['subject_sets']['report_only']),'、'.join(data['subject_sets']['load_only'])]])
+        label = f"核对报告_第{data['run']}轮"
+    elif kind == 'approvals':
+        task, relation, _, _ = service.checked(session, item, run)
+        a = session.get(TypeApproval, task.id)
+        if not a: raise service.Conflict('本轮尚未保存审批记录')
+        from datetime import timedelta
+        sheet(wb, '类型审批记录', ['月份','轮次','类型','决定','主体数','结果数','操作人','北京时间','请求幂等号','结果指纹'],
+              ([month,relation.number,c['subject_type'],a.decisions[c['subject_type']],c['subjects'],c['results'],a.operator,str(a.created_at+timedelta(hours=8)),a.request_id,a.snapshot] for c in a.scope['cards'] if c['subjects']))
+        label = f'审批记录_第{relation.number}轮'
+    else: raise ValueError('未知的导出类型')
+    path = settings.data_dir / item.id / f'{label}_{month}_{uuid4().hex[:8]}.xlsx'
+    wb.save(path); wb.close()
+    return path

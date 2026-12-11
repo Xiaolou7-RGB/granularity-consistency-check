@@ -40,6 +40,13 @@
           </div>
           {% endfor %}
         </div>
+        <div class="price-config">
+          <div class="price-field"><label for="annualPrice">年度参考价（元/MWh）</label>
+            <input type="number" id="annualPrice" step="0.001" min="0" value="344.845" required></div>
+          <div class="price-field"><label for="monthlyPrice">月度参考价（元/MWh）</label>
+            <input type="number" id="monthlyPrice" step="0.001" min="0" value="397.575" required></div>
+          <p class="price-hint">只配置这两个参数；现货参考价、整体现货/合约电费、调节资金等由系统自算。</p>
+        </div>
         <div class="form-footer">
           <div class="actions">
             <button type="button" id="newTask" hidden>新建核验</button>
@@ -65,22 +72,26 @@
       <div class="section-head"><div><h2 id="resultTitle">颗粒度表核对结果</h2><p id="resultHint" class="sr">按原表主体行、字段列展示，差异直接标在对应单元格。</p></div>
         <a class="button" id="export" download>导出全部核对结果</a></div>
       <div class="metrics" aria-label="校验统计">
-        {% for key, label in [('all','个主体'),('subject_consistent','个一致'),('subject_diff','个不一致'),('subject_missing','个缺少依据')] %}
+        {% for key, label in [('all','个主体'),('subject_consistent','个一致'),('subject_diff','个不一致')] %}
           <button class="metric" data-scope="{{ key }}"><strong>—</strong><span>{{ label }}</span></button>
         {% endfor %}
       </div>
       <p id="metricNote" class="metric-note"></p>
+      <div id="typeApprovals" class="type-approvals" hidden>
+        <div class="type-approvals-head"><strong>按主体类型审批</strong><small>选择类型，批量处理该类型全部待审批项</small></div>
+        <div id="typeApprovalButtons" class="type-approval-buttons"></div>
+      </div>
       <p id="approvalFeedback" class="approval-feedback" role="status" hidden></p>
       <div class="toolbar">
         <div><label class="sr" for="search">搜索主体、编码或字段</label><input type="search" id="search" placeholder="搜索主体、编码或字段">
           <label for="statusFilter" class="sr">结论筛选</label>
-          <select id="statusFilter"><option value="">全部结论</option>{% for state in ['不一致','依据不足','一致'] %}<option>{{ state }}</option>{% endfor %}</select>
+          <select id="statusFilter"><option value="">全部结论</option>{% for state in ['不一致','一致'] %}<option>{{ state }}</option>{% endfor %}</select>
           <label class="pending-filter"><input type="checkbox" id="pendingOnly"> 只看待审批</label></div>
         <label class="field-select">显示字段 <select id="fields"></select></label>
       </div>
       <div class="legend"><div>
-        <span><i class="diff"></i>不一致</span><span><i class="missing"></i>依据不足</span><span><i class="pass"></i>一致</span>
-      </div><small>格内显示原值与本次核算值，点击右侧「审批」可批量处理该主体全部待审批异常</small></div>
+        <span><i class="diff"></i>不一致</span><span><i class="pass"></i>一致</span>
+      </div><small>格内显示原值与本次核算值，异常项在「按主体类型审批」中按售电公司、批发用户批量处理</small></div>
       <div id="grid" tabindex="0" role="region" aria-label="逐主体逐字段核验结果" aria-busy="false"></div>
       <div class="pager">
         <span id="page" role="status"></span>
@@ -109,12 +120,10 @@
     <button id="closeSubjectApproval" class="icon-close" aria-label="关闭异常项审批">×</button></div>
   <div class="subject-approval-content">
     <p id="subjectApprovalName" class="subject-approval-name"></p>
-    <p class="subject-approval-hint">包含该主体所有字段的待审批异常项。</p>
+    <p id="subjectApprovalHint" class="subject-approval-hint">包含该主体所有字段的待审批异常项。</p>
     <div id="subjectApprovalChoose">
       <div class="subject-selection" aria-label="快速选择审批项目">
-        <label><input type="checkbox" id="subjectSelectAll">全选异常项</label>
-        <label class="selection-diff"><input type="checkbox" id="subjectSelectDiff">不一致 <span id="subjectDiffCount"></span></label>
-        <label class="selection-missing"><input type="checkbox" id="subjectSelectMissing">依据不足 <span id="subjectMissingCount"></span></label>
+        <label><input type="checkbox" id="subjectSelectAll">全选全部 <span id="subjectGroupCount"></span></label>
         <button id="subjectReload" class="link" type="button">刷新项目</button>
       </div>
       <div id="subjectApprovalItems" class="subject-approval-items"></div>

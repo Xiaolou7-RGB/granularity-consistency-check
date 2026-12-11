@@ -1,5 +1,8 @@
 'use strict';
-let subjectApproval, subjectItems = [], subjectSelected = new Set(), subjectBusy = false, subjectPreview;
+let subjectApproval, subjectItems = [], subjectGroups = [], subjectDetails = new Map(), subjectSelected = new Set(), subjectBusy = false, subjectPreview;
+function selectedIds() {
+  return subjectGroups.filter(g => subjectSelected.has(g.id)).flatMap(g => g.result_ids);
+}
 function subjectApprovalError(error) {
   if (!$('subjectApprovalDialog').open) { onError(error); return; }
   $('subjectApprovalError').hidden = false;
@@ -9,19 +12,22 @@ function subjectAction(id, handler, event = 'click') {
   $(id).addEventListener(event, e => Promise.resolve(handler(e)).catch(subjectApprovalError));
 }
 function paintSubjectSelection() {
-  const selected = subjectSelected.size;
-  $('subjectApprovalSelected').textContent = '已选 '+selected+' / '+subjectItems.length+' 项';
-  $('subjectApprove').textContent = '审批通过（'+selected+'）';
-  $('subjectReject').textContent = '不通过（'+selected+'）';
-  $('subjectApprove').disabled = $('subjectReject').disabled = subjectBusy || !selected;
-  for (const [id,status] of [['subjectSelectAll',''],['subjectSelectDiff','不一致'],['subjectSelectMissing','依据不足']]) {
-    const checkbox = $(id), members = subjectItems.filter(item => !status || item.status === status);
-    checkbox.checked = !!members.length && members.every(item => subjectSelected.has(item.id));
-    checkbox.indeterminate = !checkbox.checked && members.some(item => subjectSelected.has(item.id));
-    checkbox.disabled = subjectBusy || !members.length;
+  const units = subjectGroups;
+  const selectedUnits = units.filter(unit => subjectSelected.has(unit.id)).length;
+  const selectedChecks = selectedIds().length;
+  $('subjectApprovalSelected').textContent = '已选 '+selectedUnits+' / '+units.length+' 组（'+selectedChecks+' 项）';
+  $('subjectApprove').textContent = '审批通过（'+selectedUnits+'）';
+  $('subjectReject').textContent = '不通过（'+selectedUnits+'）';
+  $('subjectApprove').disabled = $('subjectReject').disabled = subjectBusy || !selectedUnits;
+  const all = $('subjectSelectAll');
+  all.checked = !!units.length && units.every(unit => subjectSelected.has(unit.id));
+  all.indeterminate = !all.checked && units.some(unit => subjectSelected.has(unit.id));
+  all.disabled = subjectBusy || !units.length;
+  for (const input of $('subjectApprovalItems').querySelectorAll('input[data-group-id]')) {
+    input.checked = subjectSelected.has(input.dataset.groupId);
   }
-  for (const input of $('subjectApprovalItems').querySelectorAll('input[type=checkbox]')) {
-    input.checked = subjectSelected.has(Number(input.dataset.resultId));
+  for (const input of $('subjectApprovalItems').querySelectorAll('input[data-group-ref]')) {
+    input.checked = subjectSelected.has(input.dataset.groupRef);
   }
 }
 function setSubjectBusy(busy) {
@@ -43,91 +49,150 @@ function showSubjectChoose() {
   $('subjectApprove').hidden = $('subjectReject').hidden = false;
   $('subjectApprovalError').hidden = true;
 }
-function renderSubjectItems() {
-  $('subjectDiffCount').textContent = '（'+subjectItems.filter(item => item.status === '不一致').length+'）';
-  $('subjectMissingCount').textContent = '（'+subjectItems.filter(item => item.status === '依据不足').length+'）';
-  const fields = new Map();
-  for (const item of subjectItems) fields.set(item.rule_id,(fields.get(item.rule_id) || 0)+1);
-  $('subjectApprovalItems').replaceChildren(...subjectItems.map((item,index) => {
-    const article = node('article'), heading = node('div'), choose = node('input'), label = node('span');
-    article.className = 'subject-approval-item'; heading.className = 'subject-item-heading';
-    choose.type = 'checkbox'; choose.id = 'subject-item-'+item.id; choose.dataset.resultId = String(item.id);
-    label.id = 'subject-item-title-'+item.id; label.className = 'subject-item-title';
-    label.textContent = item.field+(fields.get(item.rule_id) > 1 ? ' · '+checkLabel({...item,level:item.evidence?.level},item.field,2,index) : '');
-    choose.setAttribute('aria-labelledby',label.id);
-    choose.onchange = () => { choose.checked ? subjectSelected.add(item.id) : subjectSelected.delete(item.id); paintSubjectSelection(); };
-    const expand = node('button'), arrow = node('span','▸');
-    expand.type = 'button'; expand.className = 'subject-item-toggle'; arrow.className = 'subject-item-arrow'; arrow.setAttribute('aria-hidden','true');
-    expand.setAttribute('aria-label','展开 '+label.textContent+' 的核算详情'); expand.setAttribute('aria-expanded','false');
-    const content = node('div'); content.id = 'subject-item-detail-'+item.id; content.hidden = true; content.className = 'subject-item-detail';
-    expand.setAttribute('aria-controls',content.id);
-    const badge = node('span',item.status); badge.className = 'subject-status '+colors[item.status];
-    expand.append(arrow,label,badge); heading.append(choose,expand);
-    const context = subjectApproval;
-    let loaded = false, loading;
-    async function loadContent() {
-      if (loaded) return;
-      if (loading) return loading;
-      content.textContent = '正在读取核算详情…'; content.setAttribute('aria-busy','true');
-      loading = (async () => {
-        try {
-          const data = await api('/tasks/'+context.tid+'/results/'+item.id+'?include_algorithm=true');
-          if (context !== subjectApproval || !content.isConnected) return;
-          const basic = basicExplanation(data), formula = formulaExplanation(data);
-          basic.open = formula.open = true;
-          content.replaceChildren(detailValues(data.result),basic,formula);
-          if (data.approval !== '待审批') {
-            const changed = node('p','该项审批状态已变化，请刷新项目后重新选择。'); changed.className = 'subject-item-error'; content.append(changed);
-          }
-          loaded = true;
-        } catch (error) {
-          if (context !== subjectApproval || !content.isConnected) return;
-          const message = node('p',error.message), retry = node('button','重新加载');
-          message.className = 'subject-item-error'; retry.type = 'button'; retry.disabled = subjectBusy;
-          retry.onclick = () => loadContent(); content.replaceChildren(message,retry);
-        } finally {
-          content.setAttribute('aria-busy','false'); loading = null;
+function detailLoader(content, resultId, context) {
+  let loaded = false, loading;
+  return async () => {
+    if (loaded) return;
+    if (loading) return loading;
+    content.textContent = '正在读取核算详情…'; content.setAttribute('aria-busy','true');
+    loading = (async () => {
+      try {
+        const data = await api('/tasks/'+context.tid+'/results/'+resultId+'?include_algorithm=true');
+        if (context !== subjectApproval || !content.isConnected) return;
+        const basic = basicExplanation(data), formula = formulaExplanation(data);
+        basic.open = formula.open = true;
+        content.replaceChildren(detailValues(data.result),basic,formula);
+        if (data.approval !== '待审批') {
+          const changed = node('p','该项审批状态已变化，请刷新项目后重新选择。'); changed.className = 'subject-item-error'; content.append(changed);
         }
-      })();
-      return loading;
-    }
+        loaded = true;
+      } catch (error) {
+        if (context !== subjectApproval || !content.isConnected) return;
+        const message = node('p',error.message), retry = node('button','重新加载');
+        message.className = 'subject-item-error'; retry.type = 'button'; retry.disabled = subjectBusy;
+        retry.onclick = () => detailLoader(content, resultId, context)(); content.replaceChildren(message,retry);
+      } finally {
+        content.setAttribute('aria-busy','false'); loading = null;
+      }
+    })();
+    return loading;
+  };
+}
+function makeArticle({id, labelText, badgeStatus, checkboxAttrs, onToggle, loadContent, detailId}) {
+  const article = node('article'), heading = node('div'), choose = node('input'), label = node('span');
+  article.className = 'subject-approval-item'; heading.className = 'subject-item-heading';
+  choose.type = 'checkbox'; choose.id = 'subject-item-'+detailId;
+  for (const [key,value] of Object.entries(checkboxAttrs)) choose.dataset[key] = value;
+  choose.setAttribute('aria-labelledby','subject-item-title-'+detailId);
+  label.id = 'subject-item-title-'+detailId; label.className = 'subject-item-title';
+  label.textContent = labelText;
+  const expand = node('button'), arrow = node('span','▸');
+  expand.type = 'button'; expand.className = 'subject-item-toggle'; arrow.className = 'subject-item-arrow'; arrow.setAttribute('aria-hidden','true');
+  expand.setAttribute('aria-label','展开 '+labelText+' 的核算详情'); expand.setAttribute('aria-expanded','false');
+  const content = node('div'); content.id = 'subject-item-detail-'+detailId; content.hidden = true; content.className = 'subject-item-detail';
+  expand.setAttribute('aria-controls',content.id);
+  const badge = node('span',badgeStatus); badge.className = 'subject-status '+colors[badgeStatus];
+  expand.append(arrow,label,badge); heading.append(choose,expand);
+  let loadContentFn = loadContent;
+  expand.onclick = async () => {
+    content.hidden = !content.hidden;
+    const open = !content.hidden;
+    article.dataset.expanded = String(open); arrow.textContent = open ? '▾' : '▸';
+    expand.setAttribute('aria-expanded',String(open));
+    expand.setAttribute('aria-label',(open ? '收起 ' : '展开 ')+labelText+' 的核算详情');
+    if (open && loadContentFn) await loadContentFn();
+  };
+  article.append(heading,content);
+  return {article,choose};
+}
+function renderGroupItems() {
+  const units = subjectGroups;
+  $('subjectGroupCount').textContent = '（'+units.length+' 组）';
+  const context = subjectApproval;
+  $('subjectApprovalItems').replaceChildren(...units.map(group => {
+    const reasonText = group.reason ? ' · '+String(group.reason).replace(/[；;].*$/,'') : '';
+    const labelText = group.field+' · '+group.subchecks+' 项 / '+group.subjects+' 个主体'+reasonText;
+    const {article,choose} = makeArticle({
+      id:group.id, labelText, badgeStatus:group.status,
+      checkboxAttrs:{groupId:group.id}, detailId:'g-'+group.id,
+      loadContent:null,
+    });
+    choose.onchange = () => { choose.checked ? subjectSelected.add(group.id) : subjectSelected.delete(group.id); paintSubjectSelection(); };
+    const content = article.querySelector('.subject-item-detail');
+    let loaded = false;
+    const expand = article.querySelector('.subject-item-toggle');
     expand.onclick = async () => {
       content.hidden = !content.hidden;
       const open = !content.hidden;
-      article.dataset.expanded = String(open); arrow.textContent = open ? '▾' : '▸';
+      article.dataset.expanded = String(open);
+      expand.querySelector('.subject-item-arrow').textContent = open ? '▾' : '▸';
       expand.setAttribute('aria-expanded',String(open));
-      expand.setAttribute('aria-label',(open ? '收起 ' : '展开 ')+label.textContent+' 的核算详情');
-      if (open) await loadContent();
+      if (open && !loaded) {
+        loaded = true;
+        renderGroupDetails(content, group, context);
+      }
     };
-    article.append(heading,content); return article;
+    return article;
   }));
-  if (!subjectItems.length) $('subjectApprovalItems').append(node('p','该主体没有待审批异常项。'));
+  if (!units.length) $('subjectApprovalItems').append(node('p','本类型没有待审批异常项。'));
   paintSubjectSelection();
 }
+function renderGroupDetails(content, group, context) {
+  const members = group.result_ids.map(id => subjectDetails.get(id)).filter(Boolean);
+  content.replaceChildren(...members.map(item => {
+    const labelText = item.field+' · '+item.column+item.row+(item.difference != null ? ' · 差额 '+item.difference : '');
+    const {article,choose} = makeArticle({
+      id:item.id, labelText, badgeStatus:item.status,
+      checkboxAttrs:{groupRef:group.id}, detailId:'r-'+item.id,
+      loadContent:null,
+    });
+    choose.disabled = true;
+    choose.checked = subjectSelected.has(group.id);
+    choose.setAttribute('aria-label','本组按整组审批，请在上方勾选整组');
+    const expand = article.querySelector('.subject-item-toggle');
+    const detailContent = article.querySelector('.subject-item-detail');
+    const load = detailLoader(detailContent, item.id, context);
+    expand.onclick = async () => {
+      detailContent.hidden = !detailContent.hidden;
+      const open = !detailContent.hidden;
+      article.dataset.expanded = String(open);
+      expand.querySelector('.subject-item-arrow').textContent = open ? '▾' : '▸';
+      expand.setAttribute('aria-expanded',String(open));
+      if (open) await load();
+    };
+    return article;
+  }));
+  if (!members.length) content.append(node('p','该组明细暂不可用。'));
+}
+function renderSubjectItems() {
+  renderGroupItems();
+}
 async function loadSubjectItems() {
-  subjectItems = []; subjectSelected = new Set(); showSubjectChoose();
-  $('subjectApprovalItems').textContent = '正在读取该主体的待审批项目…'; setSubjectBusy(true);
+  subjectItems = []; subjectGroups = []; subjectDetails = new Map(); subjectSelected = new Set(); showSubjectChoose();
+  const {tid,type} = subjectApproval;
+  $('subjectApprovalItems').textContent = '正在读取「'+type+'」的待审批项目…';
+  setSubjectBusy(true);
   try {
-    const {tid,subject} = subjectApproval;
-    const params = new URLSearchParams({sheet:subject.sheet,row:subject.row});
-    const data = await api('/tasks/'+tid+'/subject-approvals?'+params);
-    subjectItems = data.items; renderSubjectItems();
+    const data = await api('/tasks/'+tid+'/type-approvals?'+new URLSearchParams({subject_type:type}));
+    subjectItems = data.items || [];
+    subjectDetails = new Map(subjectItems.map(item => [item.id,item]));
+    subjectGroups = data.groups || [];
+    renderGroupItems();
   } finally { setSubjectBusy(false); }
 }
-async function openSubjectApproval(subject) {
-  subjectApproval = {tid:task.id,subject};
-  $('subjectApprovalName').replaceChildren(node('strong',subject.name),node('small',subject.code));
+async function openTypeApproval(subjectType) {
+  subjectApproval = {tid:task.id,type:subjectType};
+  $('subjectApprovalName').replaceChildren(node('strong',subjectType),node('small','本类型全部主体'));
+  $('subjectApprovalHint').textContent = '包含「'+subjectType+'」所有主体、所有字段的待审批异常项。';
   $('subjectApprovalDialog').showModal();
   await loadSubjectItems();
 }
-for (const [id,status] of [['subjectSelectAll',''],['subjectSelectDiff','不一致'],['subjectSelectMissing','依据不足']]) {
-  subjectAction(id,e => {
-    for (const item of subjectItems.filter(item => !status || item.status === status)) {
-      e.target.checked ? subjectSelected.add(item.id) : subjectSelected.delete(item.id);
-    }
-    paintSubjectSelection();
-  },'change');
-}
+subjectAction('subjectSelectAll',e => {
+  for (const unit of subjectGroups) {
+    e.target.checked ? subjectSelected.add(unit.id) : subjectSelected.delete(unit.id);
+  }
+  paintSubjectSelection();
+},'change');
 function returnToSubjectSelection() {
   showSubjectChoose(); $('subjectApprove').focus();
 }
@@ -142,20 +207,14 @@ async function previewSubjectApproval(decision) {
   $('subjectApprovalError').hidden = true; setSubjectBusy(true);
   try {
     const preview = await api('/tasks/'+subjectApproval.tid+'/approval-batches/preview',{
-      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({result_ids:[...subjectSelected]})});
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({result_ids:selectedIds()})});
     subjectPreview = {...preview,decision,request_id:crypto.randomUUID()};
     $('subjectApprovalTitle').textContent = '确认'+decision+preview.subchecks+'项？';
     $('subjectConfirmIcon').textContent = decision === '通过' ? '✓' : '×';
     $('subjectConfirmIcon').hidden = false;
     $('subjectPreviewHint').textContent = decision === '通过' ? '沿用原报表值，保留核对结果。' : '所选项目将标记为不通过。';
-    const ids = new Set(preview.result_ids), selected = subjectItems.filter(item => ids.has(item.id));
-    $('subjectPreviewTypes').replaceChildren();
-    for (const status of ['不一致','依据不足']) {
-      const count = selected.filter(item => item.status === status).length;
-      if (!count) continue;
-      const badge = node('span',status+' '+count+' 项');
-      badge.className = 'subject-confirm-badge '+colors[status]; $('subjectPreviewTypes').append(badge);
-    }
+    const badge = node('span','共 '+preview.subchecks+' 项待审批');
+    badge.className = 'subject-confirm-badge diff'; $('subjectPreviewTypes').replaceChildren(badge);
     $('subjectApprovalChoose').hidden = $('subjectApprove').hidden = $('subjectReject').hidden = true;
     $('subjectApprovalPreview').hidden = $('subjectConfirm').hidden = false;
     $('subjectBackToChoose').hidden = false; $('subjectApprovalSelected').hidden = true;

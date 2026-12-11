@@ -47,7 +47,7 @@ def approval_app(mysql, monkeypatch, tmp_path):
     client = TestClient(app)
     task_ids = []
 
-    def seed(specs=((2, '存在差异'), (2, '依据不足')), phase='completed'):
+    def seed(specs=((2, '存在差异'), (2, '依据不足')), phase='completed', types=None):
         tid = str(uuid4())
         task_ids.append(tid)
         directory = tmp_path / tid
@@ -79,8 +79,11 @@ def approval_app(mysql, monkeypatch, tmp_path):
             session.add(SourceFile(task_id=tid, role='report', name='原始颗粒度表.xlsx',
                                    sha256=fingerprint(path), path=str(path)))
             for row in rows:
+                cells = {'O': {'value': '100'}, 'F': {'value': '2026-10'}}
+                if types:
+                    cells['D'] = {'kind': 's', 'value': types.get(row, '售电公司')}
                 session.add(Subject(task_id=tid, sheet='sheet1', row=row, code=str(row), name=f'合成主体{row}',
-                                    cells={'O': {'value': '100'}, 'F': {'value': '2026-10'}}))
+                                    cells=cells))
             for index, (row, status) in enumerate(specs):
                 result = Result(task_id=tid, sheet='sheet1', row=row, column='O', rule_id='R15',
                                 code=str(row), check_type=f'test_{index}', reported='100', calculated='98',
@@ -144,7 +147,7 @@ def test_legacy_notes_multi_checks_original_bytes_and_rejection(approval_app):
     assert client.get(final_url).status_code == 409  # An old URL is rechecked.
     detail = client.get(f'/api/tasks/{tid}/results/{ids[1]}').json()
     assert detail['approval'] == '不通过' and len(detail['reviews']) == 2
-    assert detail['result']['status'] == '依据不足' and detail['result']['reported'] == '100'
+    assert detail['result']['status'] == '存在差异' and detail['result']['reported'] == '100'
     detail_file = client.get(f'/api/tasks/{tid}/export')
     assert detail_file.status_code == 200
     book = load_workbook(BytesIO(detail_file.content), read_only=True)
@@ -264,27 +267,34 @@ def test_failed_download_releases_transaction(approval_app):
         assert session.scalar(select(Task).where(Task.id == tid).with_for_update(nowait=True))
 
 
-def test_three_visible_conclusions_match_filters_details_and_exports(approval_app):
+def test_two_conclusions_include_legacy_failures_in_filters_details_and_exports(approval_app):
     client, seed, _ = approval_app
     original = ('存在差异', '依据不足', '一致', '不适用', '未执行')
-    visible = ('不一致', '依据不足', '一致', '依据不足', '依据不足')
+    visible = ('不一致', '不一致', '一致', '不一致', '不一致')
     tid, ids, _ = seed(tuple((row, status) for row, status in enumerate(original, start=2)))
     grid = client.get(f'/api/tasks/{tid}/grid').json()
     assert [row['cells']['R15']['state'] for row in grid['items']] == list(visible)
-    for label, rows in [('不一致', [2]), ('依据不足', [3, 5, 6]), ('一致', [4])]:
-        filtered = client.get(f'/api/tasks/{tid}/grid', params={'status': label}).json()
+    for label, rows in [('不一致', [2, 3, 5, 6]), ('一致', [4])]:
+        filtered = client.get(f'/api/tasks/{tid}/grid', params={'status': label})
+        assert filtered.status_code == 200, (label, filtered.text)
+        filtered = filtered.json()
         assert [row['row'] for row in filtered['items']] == rows
         results = client.get(f'/api/tasks/{tid}/results', params={'status': label}).json()
         assert [row['row'] for row in results['items']] == rows
     for rid, raw, shown in zip(ids, original, visible):
         result = client.get(f'/api/tasks/{tid}/results/{rid}').json()['result']
-        assert result['status'] == raw and result['display_status'] == shown
+        assert result['status'] == ('一致' if raw == '一致' else '存在差异')
+        assert result['display_status'] == shown
+    assert client.get(f'/api/tasks/{tid}/grid', params={'status':'依据不足'}).status_code == 422
+    assert client.get(f'/api/tasks/{tid}/grid', params={'scope':'subject_missing'}).status_code == 422
     assert overview(client, tid)['counts']['consistent'] == 1
     detail_file = client.get(f'/api/tasks/{tid}/export')
     assert detail_file.status_code == 200
     book = load_workbook(BytesIO(detail_file.content), read_only=True)
     assert [row[5] for row in list(book['核对差异明细'].values)[1:]] == list(visible)
-    assert [row[6] for row in list(book['核对差异明细'].values)[1:]] == ['无需人工审批'] * len(visible)
+    # 审批结论按契约给出四态：需要审批的机器结论未决时为“待审批”，其余为“无需人工审批”。
+    assert [row[6] for row in list(book['核对差异明细'].values)[1:]] == [
+        '待审批' if raw in ('存在差异', '依据不足') else '无需人工审批' for raw in original]
     book.close()
     for rid in ids[:2]:
         assert decide(client, tid, rid).status_code == 200
@@ -293,7 +303,7 @@ def test_three_visible_conclusions_match_filters_details_and_exports(approval_ap
 
 
 @pytest.mark.parametrize('same_cell', [True, False])
-def test_subject_summary_overlaps_exceptions_and_filters_all_fields_without_changing_on_approval(approval_app, same_cell):
+def test_subject_summary_merges_legacy_failures_and_tracks_final_decisions(approval_app, same_cell):
     client, seed, mysql = approval_app
     tid, ids, _ = seed(((2, '存在差异'), (2, '依据不足'), (3, '依据不足'),
                         (4, '一致'), (5, '不适用'), (6, '未执行'), (7, '存在差异'), (8, '一致')))
@@ -308,9 +318,9 @@ def test_subject_summary_overlaps_exceptions_and_filters_all_fields_without_chan
         session.add(Result(task_id=tid, sheet='sheet1', row=2, column='N', rule_id='R14', code='2',
                            check_type='subject_summary_test', reported='100', calculated='100', difference=0,
                            unit='MWh', status='一致', reason='合成：不一致主体中的另一正常字段', evidence={}))
-    expected = {'total':7, 'consistent':2, 'diff':2, 'missing':4, 'both':1}
+    expected = {'total':7, 'consistent':2, 'diff':5}
     assert overview(client, tid)['subject_counts'] == expected
-    for scope, rows in [('subject_consistent',[4,8]), ('subject_diff',[2,7]), ('subject_missing',[2,3,5,6])]:
+    for scope, rows in [('subject_consistent',[4,8]), ('subject_diff',[2,3,5,6,7])]:
         response = client.get(f'/api/tasks/{tid}/grid', params={'scope':scope, 'limit':1})
         assert response.status_code == 200, response.text
         assert response.json()['total'] == len(rows)
@@ -320,15 +330,13 @@ def test_subject_summary_overlaps_exceptions_and_filters_all_fields_without_chan
     filtered = client.get(f'/api/tasks/{tid}/grid', params={'scope':'subject_diff','fields':'R14'}).json()
     assert filtered['total'] == 1 and filtered['items'][0]['row'] == 2
     assert filtered['items'][0]['cells']['R14']['state'] == '一致'
-    mixed = client.get(f'/api/tasks/{tid}/grid', params={'scope':'subject_missing','fields':'R14'}).json()
-    assert mixed['total'] == 1 and mixed['items'][0]['row'] == 2
-    assert mixed['items'][0]['exception_counts'] == {'diff':1, 'missing':1}
+    assert filtered['items'][0]['exception_counts'] == {'diff':1 if same_cell else 2}
     assert decide(client, tid, ids[0]).status_code == 200
     assert decide(client, tid, ids[1]).status_code == 200
     # 两项均审批通过后，主体 2 的对外结论转为一致：统计按最终结论变化。
-    assert overview(client, tid)['subject_counts'] == {'total':7, 'consistent':3, 'diff':1, 'missing':3, 'both':0}
+    assert overview(client, tid)['subject_counts'] == {'total':7, 'consistent':3, 'diff':4}
     approved = client.get(f'/api/tasks/{tid}/grid', params={'scope':'subject_diff'}).json()
-    assert [subject['row'] for subject in approved['items']] == [7]
+    assert [subject['row'] for subject in approved['items']] == [3,5,6,7]
     # 机器结论不变，最终结论按人工决定换算；导出同一口径。
     detail = client.get(f"/api/tasks/{tid}/results/{ids[0]}").json()['result']
     assert detail['status'] == '存在差异' and detail['final_status'] == '一致'
@@ -341,6 +349,13 @@ def test_subject_summary_overlaps_exceptions_and_filters_all_fields_without_chan
     assert searched['total'] == 1 and searched['items'][0]['row'] == 7
 
 
+def test_detail_cites_the_v2_spec_row_instead_of_the_legacy_sheet_row(approval_app):
+    client, seed, _ = approval_app
+    tid, ids, _ = seed()
+    detail = client.get(f'/api/tasks/{tid}/results/{ids[0]}', params={'include_algorithm':True}).json()
+    assert detail['source_ref'] == '规则快照「3_字段计算规格」第 11 行。'
+
+
 def test_detail_algorithm_reference_preserves_task_formula_values_and_original(approval_app):
     client, seed, mysql = approval_app
     tid, ids, original = seed()
@@ -349,6 +364,8 @@ def test_detail_algorithm_reference_preserves_task_formula_values_and_original(a
     catalog = json.loads(snapshot.read_text(encoding='utf-8'))
     field = next(rule for rule in catalog['rules'] if rule['id'] == 'R15')
     field['formula'] = '历史任务专属公式 O=已保存公式'
+    # 模拟历史任务快照：没有说明书 v2 的三步算法，只能回退到旧的参考文件。
+    field.pop('steps', None)
     snapshot.write_text(json.dumps(catalog, ensure_ascii=False), encoding='utf-8')
     with Session(mysql) as session, session.begin():
         session.get(Result, ids[0]).evidence = {'executed_formula':'本次实际执行的历史公式'}
@@ -367,6 +384,7 @@ def test_detail_algorithm_reference_preserves_task_formula_values_and_original(a
         assert detail['paragraphs']
         algorithm_only = client.get(f'/api/tasks/{tid}/results/{rid}', params={'include_algorithm':True}).json()
         assert algorithm_only['algorithm_reference'] == reference
+        assert algorithm_only['source_ref'] is None
         assert algorithm_only['result'] == before['result']
         assert 'paragraphs' not in algorithm_only
     assert sha256(original.read_bytes()).hexdigest() == original_hash
@@ -399,17 +417,18 @@ def test_subject_approval_lists_full_row_and_preserves_each_comparison(approval_
     page = client.get(f'/api/tasks/{tid}/grid', params={'status':'不一致', 'fields':'R15', 'limit':1}).json()
     subject = page['items'][0]
     assert subject['approval_counts'] == {'pending':2, 'approved':0, 'rejected':0}
-    assert subject['exception_counts'] == {'diff':1, 'missing':1}
+    assert subject['exception_counts'] == {'diff':1}
     comparison = subject['cells']['R15']['comparisons'][0]
+    assert {item['id'] for item in subject['cells']['R15']['comparisons']} == set(ids[:2])
     assert comparison['calculated'] == '98.1234567890123456789012345'
     assert comparison['difference'] == '1.8765432109876543210987655'
     response = client.get(f'/api/tasks/{tid}/subject-approvals', params={'sheet':'sheet1', 'row':2})
     assert response.status_code == 200, response.text
     items = response.json()['items']
     assert {item['id'] for item in items} == set(ids[:2])
-    assert {item['status'] for item in items} == {'不一致', '依据不足'}
+    assert {item['status'] for item in items} == {'不一致'}
     assert all(item['field'] and item['row'] == 2 for item in items)
-    selected = [item['id'] for item in items if item['status'] == '不一致']
+    selected = [item['id'] for item in items if item['id'] == ids[0]]
     preview = client.post(f'/api/tasks/{tid}/approval-batches/preview', json={'result_ids':selected}).json()
     assert preview['result_ids'] == ids[:1] and preview['subchecks'] == preview['cells'] == preview['subjects'] == 1
     body = batch_body(preview)
@@ -534,3 +553,44 @@ def test_concurrent_batch_retry_only_records_once(approval_app):
     assert sum(not output['replayed'] for output in outputs) == 1
     with Session(mysql) as session:
         assert len(session.scalars(select(Review).where(Review.task_id == tid)).all()) == len(ids)
+
+
+def test_type_approvals_split_pending_by_subject_type(approval_app):
+    """按主体类型拆分审批：售电公司、批发用户各自汇总并整批处理，底层仍走单级审批链路。"""
+    client, seed, mysql = approval_app
+    tid, ids, _ = seed(((2, '存在差异'), (2, '依据不足'), (3, '存在差异'), (4, '依据不足')),
+                       types={2: '售电公司', 3: '批发用户', 4: '售电公司'})
+    data = overview(client, tid)
+    types = {item['type']: item for item in data['type_approvals']}
+    assert set(types) == {'售电公司', '批发用户'}
+    assert types['售电公司'] == {'type': '售电公司', 'pending': 3, 'diff': 3,
+                                 'subjects': 2, 'cells': 2}
+    assert types['批发用户']['pending'] == 1 and types['批发用户']['subjects'] == 1
+
+    retail = client.get(f'/api/tasks/{tid}/type-approvals', params={'subject_type': '售电公司'}).json()
+    assert retail['subchecks'] == 3 and retail['subjects'] == 2
+    assert sorted({item['row'] for item in retail['items']}) == [2, 4]
+    # 分组结构：同一规则+原因聚合为组，组内 result_ids 完整覆盖本类型明细且不越界。
+    assert [group['rule_id'] for group in retail['groups']] == sorted(g['rule_id'] for g in retail['groups'])
+    assert sorted(rid for group in retail['groups'] for rid in group['result_ids']) == sorted(item['id'] for item in retail['items'])
+    assert all(group['subjects'] >= 1 and group['subchecks'] >= 1 for group in retail['groups'])
+
+    wholesale = client.get(f'/api/tasks/{tid}/type-approvals', params={'subject_type': '批发用户'}).json()
+    assert wholesale['subchecks'] == 1 and {item['row'] for item in wholesale['items']} == {3}
+    # 批发用户的组不能含售电公司的 result_id（防止按组预览时越类型审批）。
+    retail_ids = {item['id'] for item in retail['items']}
+    assert not any(rid in retail_ids for group in wholesale['groups'] for rid in group['result_ids'])
+
+    empty = client.get(f'/api/tasks/{tid}/type-approvals', params={'subject_type': '发电企业'}).json()
+    assert empty == {'items': [], 'subchecks': 0, 'subjects': 0, 'groups': []}
+
+    preview = client.post(f'/api/tasks/{tid}/approval-batches/preview',
+                          json={'result_ids': [item['id'] for item in wholesale['items']]})
+    assert preview.status_code == 200
+    body = preview.json()
+    saved = client.post(f'/api/tasks/{tid}/reviews/batch',
+                        json={'request_id': str(uuid4()), 'result_ids': body['result_ids'],
+                              'snapshot': body['snapshot'], 'decision': '通过'})
+    assert saved.status_code == 200
+    after = {item['type']: item for item in overview(client, tid)['type_approvals']}
+    assert '批发用户' not in after and after['售电公司']['pending'] == 3

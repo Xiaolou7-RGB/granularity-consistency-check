@@ -18,7 +18,7 @@ function taskLabel(t) {
   return [t.month, stamp(t.created_at) && stamp(t.created_at) + ' 建立',
     cov.subject_count ? cov.subject_count + ' 个主体' : '', phaseNames[t.phase] || '处理中'].filter(Boolean).join(' · ');
 }
-const colors = {'一致':'pass','不一致':'diff','依据不足':'missing'};
+const colors = {'一致':'pass','不一致':'diff'};
 const checkLabels = {
   month_end_comparison:'月结工作簿对照', market_recalculation:'全市场独立复算',
   threshold:'回收费用独立复算', market_allocation:'返还分配独立复算',
@@ -205,8 +205,8 @@ async function showResults(nextScope) {
   markStep('resultsStep');
   $('resultTitle').textContent = '颗粒度表核对结果';
   $('resultHint').textContent = reviewMode
-    ? '当前只显示待审批的异常项，点主体行右侧「审批」批量处理。'
-    : '按原表主体行、字段列展示，差异直接标在对应单元格；异常项在右侧「审批」处理。';
+    ? '当前只显示待审批的异常项，可在上方「按主体类型审批」批量处理。'
+    : '按原表主体行、字段列展示，差异直接标在对应单元格；异常项在「按主体类型审批」批量处理。';
   $('taskName').textContent = task.files.find(f => f.role === 'report')?.name || '颗粒度报表';
   $('taskMeta').textContent = [task.month + ' 结算', stamp(task.created_at) && stamp(task.created_at) + ' 建立'].filter(Boolean).join(' · ');
   const months = data.month_mismatch || [];
@@ -216,6 +216,7 @@ async function showResults(nextScope) {
   $('export').href = '/api/tasks/' + id + '/export';
   if (!same) {
     $('fields').replaceChildren(new Option('已核验字段（' + data.active_rules.length + '）','active'),
+      new Option('直接取原值字段（' + data.inherited_rules.length + '）','inherited'),
       new Option('全部字段（' + data.rules.length + '）','all'), ...data.rules.map(r => new Option(r.id+' · '+r.name,r.id)));
   }
   paintMetrics();
@@ -223,10 +224,10 @@ async function showResults(nextScope) {
 }
 function paintMetrics() {
   const c = overview.subject_counts;
-  const count = {all:c.total,subject_consistent:c.consistent,subject_diff:c.diff,subject_missing:c.missing};
+  const count = {all:c.total,subject_consistent:c.consistent,subject_diff:c.diff};
   const hints = {all:'全部主体',subject_consistent:'全部检查均一致的主体',
-    subject_diff:'至少一项检查不一致的主体（可同时缺少依据）',subject_missing:'至少一项检查缺少依据的主体（可同时存在不一致）'};
-  $('metricNote').textContent = '“不一致”和“缺少依据”分别统计，同一主体可同时计入；其中 '+(c.both || 0).toLocaleString('zh-CN')+' 个主体同时存在两类问题。';
+    subject_diff:'至少一项检查不一致的主体'};
+  $('metricNote').textContent = '“一致”为全部检查均一致的主体，“不一致”为至少一项检查不一致的主体；直接取原值、无需复算的字段不计入统计。';
   for (const item of metrics) {
     const key = item.dataset.scope;
     item.setAttribute('aria-pressed',String(scope === key));
@@ -241,6 +242,24 @@ function paintMetrics() {
   const summary = approvalCounts.join('，') || approval.status;
   $('approvalSummary').textContent = [summary, ...issues].join('。')+'。';
   $('approvalSummary').dataset.state = approval.rejected ? '不通过' : approval.pending || issues.length ? '待审批' : '通过';
+  renderTypeApprovals();
+}
+function renderTypeApprovals() {
+  const box = $('typeApprovals'), list = $('typeApprovalButtons');
+  const types = (overview.type_approvals || []).filter(item => item.pending > 0);
+  box.hidden = !types.length;
+  list.replaceChildren(...types.map(item => {
+    const button = node('button'); button.type = 'button'; button.className = 'type-approval';
+    const info = node('span'); info.className = 'type-approval-info';
+    info.append(node('strong',item.type), node('small',item.subjects.toLocaleString('zh-CN')+' 个主体'));
+    const count = node('span'); count.className = 'type-approval-count';
+    count.append(node('b',item.pending.toLocaleString('zh-CN')), node('small','项待审批'));
+    button.append(info, count);
+    button.title = '审批「'+item.type+'」全部待审批项';
+    button.setAttribute('aria-label','按类型审批 '+item.type+'，待审批 '+item.pending+' 项');
+    button.onclick = () => openTypeApproval(item.type).catch(subjectApprovalError);
+    return button;
+  }));
 }
 
 function pageNumbers(current, last) {
@@ -301,13 +320,13 @@ async function grid(requestedPage = currentPage, {resetScroll = true} = {}) {
     for (const c of cols) {
       const th = node('th');
       th.scope = 'col';
-      th.title = c.name;
+      th.title = c.name + (c.unit ? '（'+c.unit+'）' : '');
       th.append(node('small',c.column),node('span',c.name));
+      if (c.unit) {
+        const unit = node('small',c.unit); unit.className = 'cell-unit'; th.append(unit);
+      }
       head.append(th);
     }
-    const approvalHead = node('th','审批');
-    approvalHead.scope = 'col'; approvalHead.className = 'approval-column';
-    head.append(approvalHead);
     for (const subject of page.items) {
       const tr = body.insertRow(), th = node('th',subject.name);
       th.scope = 'row';
@@ -315,9 +334,9 @@ async function grid(requestedPage = currentPage, {resetScroll = true} = {}) {
       th.append(node('small',subject.code),node('small',[subject.type,month].filter(Boolean).join(' · ')),
         node('small','原表第 '+subject.row+' 行'));
       const counts = subject.exception_counts || {};
-      const exceptions = node('small'), diffCount = node('span','不一致 '+(counts.diff || 0)), missingCount = node('span','依据不足 '+(counts.missing || 0));
-      diffCount.className = 'exception-diff'; missingCount.className = 'exception-missing';
-      exceptions.append(diffCount,' · ',missingCount);
+      const exceptions = node('small'), diffCount = node('span','不一致 '+(counts.diff || 0));
+      diffCount.className = 'exception-diff';
+      exceptions.append(diffCount);
       exceptions.className = 'subject-exceptions'; th.append(exceptions); tr.append(th);
       for (const rule of cols) {
         const cell = subject.cells[rule.id], td = tr.insertCell();
@@ -344,17 +363,21 @@ async function grid(requestedPage = currentPage, {resetScroll = true} = {}) {
           }
           const calculated = cellValueRow('本次核算值',formatResultValue(comparison.calculated,comparison));
           calculated.classList.add('cell-calculated'); comparisonBlock.append(calculated);
-          if (comparison.difference != null && !isZeroValue(comparison.difference)) {
-            const difference = cellValueRow('差额',formatResultValue(comparison.difference,comparison)+(comparison.unit ? ' '+comparison.unit : ''));
+          // 差额为 0 也要显示（用户要求明确标出「差额 0」），不再隐藏，也不按精度补零成 0.00。
+          if (comparison.difference != null) {
+            const zero = isZeroValue(comparison.difference);
+            const text = zero ? '0' : formatResultValue(comparison.difference,comparison);
+            const difference = cellValueRow('差额',text+(comparison.unit ? ' '+comparison.unit : ''));
             difference.classList.add('cell-difference');
+            if (zero) difference.classList.add('cell-difference-zero');
             difference.title = comparison.difference_direction === 'expected - reported' ? '历史任务：核算值减原值' : '原值减本次核算值';
             comparisonBlock.append(difference);
           }
           values.append(comparisonBlock);
         }
         if (!comparisons.length) values.append(cellValueRow('本次核算值','—'));
-        if (cell.state === '依据不足' && comparisons.every(c => c.calculated == null)) {
-          const hint = node('small','需确认依据'); hint.className = 'cell-evidence'; values.append(hint);
+        if (cell.state === '不一致' && comparisons.some(c => c.comparison_unavailable)) {
+          const hint = node('small','无法核算，请查看具体原因'); hint.className = 'cell-evidence'; values.append(hint);
         }
         const footer = node('span'), address = node('small',rule.column+subject.row);
         footer.className = 'cell-footer'; address.className = 'cell-address'; footer.append(address);
@@ -365,18 +388,6 @@ async function grid(requestedPage = currentPage, {resetScroll = true} = {}) {
         btn.append(footer);
         btn.onclick = () => details(subject,rule,cell.state).catch(onError);
         td.append(btn);
-      }
-      const approvalCell = tr.insertCell(), approvals = subject.approval_counts || {};
-      approvalCell.className = 'approval-column';
-      if (approvals.pending) {
-        const approve = node('button','审批'); approve.type = 'button';
-        approve.setAttribute('aria-label','审批 '+subject.name);
-        approve.onclick = () => openSubjectApproval(subject).catch(subjectApprovalError);
-        approvalCell.append(approve,node('small','待审批 '+approvals.pending+' 项'));
-      } else approvalCell.append(node('span','—'));
-      if (approvals.approved) approvalCell.append(node('small','已通过 '+approvals.approved+' 项'));
-      if (approvals.rejected) {
-        const rejected = node('small','不通过 '+approvals.rejected+' 项'); rejected.className = 'rejected-count'; approvalCell.append(rejected);
       }
     }
     const empty = node('p','没有符合当前条件的单元格'); empty.className='empty';
@@ -408,6 +419,7 @@ action('upload',async e => {
   $('uploadButton').disabled=true; $('uploadButton').textContent='正在识别两表…';
   try {
     const body=new FormData($('upload'));
+    body.set('conditions',JSON.stringify({annual_reference_price:$('annualPrice').value,monthly_reference_price:$('monthlyPrice').value}));
     const result = await api('/tasks',{method:'POST',body});
     await historyList();
     if (serial === generation) await selectTask(result.task_id);
@@ -454,7 +466,7 @@ function detailValues(result) {
     ['颗粒度表原值',result.evidence?.comparison_reported ?? result.reported],
     ['本次核算 / 对照值',result.calculated],
     [rDirection(result),result.difference],
-    ...(result.candidate != null ? [['候选试算（依据不足）',result.candidate]] : [])
+    ...(result.candidate != null ? [['排查参考值',result.candidate]] : [])
   ].entries()) {
     const item = node('div');
     if (index === 2) item.className = 'detail-value-difference '+colors[result.display_status];
@@ -484,8 +496,8 @@ function basicExplanation(data) {
   return details;
 }
 function formulaExplanation(data) {
-  const definition = [data.result.evidence.executed_formula || data.rule.formula,
-    '规则快照「Sheet1」第 '+data.rule.source_row+' 行。'].filter(Boolean).join('\n\n');
+  const source = data.source_ref || '规则快照「Sheet1」第 '+data.rule.source_row+' 行。';
+  const definition = [data.result.evidence.executed_formula || data.rule.formula, source].filter(Boolean).join('\n\n');
   const formula = fold('查看计算公式',definition);
   formula.className = 'detail-fold'; formula.dataset.section = 'formula';
   return formula;
@@ -494,10 +506,11 @@ function checkCard(data, label, showHeading) {
   const {result:r, reviews, approval} = data;
   const article = node('article');
   article.className = 'check';
+  // 最终结论在单条记录时也要用（审批提示），必须声明在分支外。
+  const finalState = r.final_status || r.display_status;
   const heading = node('div'); heading.className = 'check-heading';
   if (showHeading) {
     heading.append(node('h4',label));
-    const finalState = r.final_status || r.display_status;
     const state = node('span',finalState); state.className = 'detail-status '+colors[finalState]; heading.append(state);
   }
   const meta = node('div'); meta.className = 'check-meta';

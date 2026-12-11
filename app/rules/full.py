@@ -1,7 +1,7 @@
 """R01–R72 handlers, including explicit evidence gaps and independent subchecks."""
 from collections import Counter
 from decimal import Decimal
-from app.rules.engine import REGISTRY,Context,NA,MISSING,cell_value,numeric
+from app.rules.engine import REGISTRY,Context,NA,cell_value,numeric
 from app.rules.numeric import rounded
 from app.rules.monthly_comparison import LOGIC_HEADERS, MONTHLY_HEADERS, SHEET, number as monthly_number, worksheet_evidence
 from app.ingest.excel import settlement_date

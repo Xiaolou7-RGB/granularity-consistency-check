@@ -1,14 +1,40 @@
 {
-  "effective": "2026-12-08",
+  "effective": "2026-12-10",
   "schema": "sheet1-v2",
-  "source_range": "rules/Sheet1!B1:N73",
+  "source": "颗粒度表计算规则_开发说明书_v2.xlsx",
+  "source_range": "3_字段计算规格!A4:J43",
   "difference_direction": "reported - expected",
-  "price_state": "unknown",
-  "market_scope_confirmed": false,
-  "province_scope_confirmed": false,
-  "precision": "中间计算按G/H及M/N；所有数值字段按对应目标单元格Excel实际数值格式确定最终核对精度（如#0.000为3位），不以XML底层补零或其他主体精度代替；常规格式按原值有效小数位数；原值和核算值均按该精度ROUND_HALF_UP后比较并计算差额，百分比按显示精度换算存储小数，内部阈值与依赖保留原算法；页面保留格式指定的末尾零，原始值留存；额外容差0",
-  "contract_blanks": "成对空白及单边缺失保留来源说明；已有可比较数值按相等或不等判一致或不一致；不把缺失补零",
-  "available_value_comparison": "原值与已有同口径同量纲数值比较并生成差额；来源缺口不降级为依据不足；独立计算依赖仍只接受完整依据值；反算价格及分配偏离量不与目标原格直接比较",
-  "execution_order": "独立G路径后评估K–N；有效补充结果保留结论，独立缺口仅覆盖说明；两路均不足仅一个审批项",
-  "constants": {"spot_weight":"0.10", "annual_weight":"0.60", "monthly_weight":"0.30", "da_upper":"1.10", "da_lower":"0.90", "da_multiple":"1.05", "annual_lower":"0.60", "annual_multiple":"1.05"}
+  "inputs": "只上传负荷侧基础数据与最小颗粒度报表两张表；不依赖规则月结表或任何月结参数文件",
+  "parameters": "界面只配置年度参考价与月度参考价，其余参数由 S0 阶段自算",
+  "constants": {
+    "limit_coefficient": "1",
+    "da_upper": "1.10",
+    "da_lower": "0.90",
+    "da_multiple": "1.05",
+    "contract_upper": "1.10",
+    "contract_lower": "0.90",
+    "contract_multiple": "1.05",
+    "annual_lower": "0.60",
+    "annual_multiple": "1.05",
+    "retail_annual": "0.60",
+    "retail_monthly": "0.30",
+    "retail_spot": "0.10"
+  },
+  "features": {
+    "signed_ratio_denominator": "I",
+    "annual_recovery_enabled": false
+  },
+  "spot_price": "现货参考价＝(Σ日前电费+Σ实时电费)÷Σ实时电量，分母是实时电量而不是日清电量；展示取3位，整体现货电费使用全精度",
+  "precision": "逐点舍入顺序为量4位、价2位、单点费用2位后月合计；所有数值字段再按目标单元格Excel实际数值格式确定最终核对精度，原值与核算值均按该精度ROUND_HALF_UP后比较并计算差额；额外容差0",
+  "conclusions": "只保存一致/存在差异，对外展示一致/不一致；无法核算时保留具体原因，不生成核算值和差额；历史异常记录按两态读取，原始证据与审批保留",
+  "required_report_inputs": "H/I 缺失或无效时，本格与依赖项目记不一致，其他项目继续计算；不补零；任一 I 缺失时，全市场 L 及依赖 L 的项目也不生成核算值",
+  "null_division": "规则要求零分母返回空的项目，原报表有数值时记不一致，核算值与差额留空；原报表本格也为空时继续沿用跳过核验规则",
+  "adjustment_price_fallback": "K 的本户 I0=0 时使用全市场实时加权均价 Σ(实时电量×实时电价)÷Σ实时电量；保留源值精度；市场输入不完整时保留原因并记不一致",
+  "inherited": "能用报表内部关系核算的字段按关系复算后比较；其余继承字段直接取原值并注明未做独立复算；边界与空值处理按开发说明书及用户最新确认执行",
+  "blockers": {
+    "B-01": "签约比例分母先按日清电量 I 实现，配置开关预留",
+    "B-02": "年度签约比例不足60%的回收已实现但开关关闭，确认后启用",
+    "B-03": "现货参考价分母按实时电量实现并记录口径",
+    "B-04": "日前实时回收边界（是否含等于10%、价差为0）待确认，本批按严格大于"
+  }
 }

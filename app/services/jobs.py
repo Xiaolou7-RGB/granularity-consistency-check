@@ -118,21 +118,23 @@ def run(engine,tid):
 
 def enqueue(engine,tid): return pool.submit(run,engine,tid)
 
-def validate_conditions(options,month):
-    from decimal import Decimal
-    if not isinstance(options,dict):raise ValueError('核验条件须为对象')
-    allowed={'price_state','coefficient','confirmation_source','market_scope_confirmed','province_scope_confirmed','green_scope_confirmed','contract_amount_confirmed','parameters','output_precision'}
-    if set(options)-allowed:raise ValueError('未知的核验条件')
-    if options.get('price_state','unknown') not in ('unknown','processed','unprocessed'):raise ValueError('价格处理状态无效')
-    confirmations=['market_scope_confirmed','province_scope_confirmed','green_scope_confirmed','contract_amount_confirmed']
-    if any(type(options.get(k,False)) is not bool for k in confirmations):raise ValueError('确认条件须为布尔值')
-    if (options.get('price_state','unknown')!='unknown' or options.get('output_precision') or any(options.get(k) for k in confirmations)) and not options.get('confirmation_source'):
-        raise ValueError('确认价格、范围或成交额时须填写正式依据来源')
-    if options.get('price_state')=='unprocessed':
-        if 'coefficient' not in options or not Decimal(str(options['coefficient'])).is_finite():raise ValueError('未处理价格须有有效限价系数')
-    keys={'annual_price','monthly_price','spot_price','contract_upper','contract_multiple'}
-    for key,p in options.get('parameters',{}).items():
-        if key not in keys or not isinstance(p,dict) or p.get('month')!=month or not p.get('source') or not Decimal(str(p.get('value'))).is_finite():raise ValueError('月度参数须含有效值、月份及正式来源：'+key)
-    for col,scale in options.get('output_precision',{}).items():
-        if col not in {r['column'] for r in load()['rules']} or type(scale) is not int or not 0<=scale<=25:raise ValueError('无效的已确认输出精度')
-    return options
+def validate_conditions(options, month):
+    """说明书 v2 只用两个配置项：年度参考价与月度参考价，其余参数全部自算。"""
+    from decimal import Decimal, InvalidOperation
+    from app.rules import spec_v2 as S
+    if not isinstance(options, dict): raise ValueError('核验条件须为对象')
+    allowed = set(S.PARAMETERS)
+    if set(options) - allowed:
+        raise ValueError('未知的核验条件：本版计算口径只配置年度参考价与月度参考价，其余参数由系统自算')
+    validated = {}
+    for key in S.PARAMETERS:
+        raw = options.get(key, S.PARAMETER_DEFAULTS[key])
+        try:
+            value = Decimal(str(raw).strip())
+        except (InvalidOperation, ValueError):
+            raise ValueError('参考价须为数值：' + S.PARAMETER_LABELS[key])
+        if not value.is_finite() or value <= 0:
+            raise ValueError('参考价须为大于 0 的数值：' + S.PARAMETER_LABELS[key])
+        # 快照写入 rules.json，必须可 JSON 序列化，因此统一存字符串。
+        validated[key] = format(value, 'f')
+    return validated

@@ -24,6 +24,11 @@ class Rule:
     auxiliary_inputs: str = ''
     auxiliary_formula: str = ''
     boundary: str = ''
+    # 说明书 v2 的计算阶段、字段状态（可算/近似/常量/继承/待确认）与展示用分步算法。
+    stage: str = ''
+    field_status: str = ''
+    unit: str = ''
+    steps: tuple = ()
 
 def validate(rules):
     errors, seen = [], {}

@@ -1,0 +1,337 @@
+{
+  "source": "负荷侧智能结算_合理差异上限_字段级.csv",
+  "sha256": "db745e6d30de76a11f4e3f407903b51f1f30c34842fe661d4a3dca2eccc72294",
+  "purpose": "逐字段合理差异上限展示",
+  "fields": {
+    "G": {
+      "ordinal": 7,
+      "source_field": "总结算电量（计量+追退补+绿电追退补）",
+      "limit": "不设"
+    },
+    "H": {
+      "ordinal": 8,
+      "source_field": "实际用电量（月度计量电量）",
+      "limit": "全省 −4,394 MWh（0.014%）"
+    },
+    "I": {
+      "ordinal": 9,
+      "source_field": "各日日清电量累计值",
+      "limit": "该户调整电量合计"
+    },
+    "J": {
+      "ordinal": 10,
+      "source_field": "调整电量",
+      "limit": "恒为 0（新口径）"
+    },
+    "K": {
+      "ordinal": 11,
+      "source_field": "调整电费",
+      "limit": "恒为 0（新口径）"
+    },
+    "L": {
+      "ordinal": 12,
+      "source_field": "批发用户和售电公司实时市场全电量之和",
+      "limit": "单值 ±0.01"
+    },
+    "M": {
+      "ordinal": 13,
+      "source_field": "日前市场统一结算点加权均价",
+      "limit": "0.0001"
+    },
+    "N": {
+      "ordinal": 14,
+      "source_field": "日前市场结算电量",
+      "limit": "0.0001"
+    },
+    "O": {
+      "ordinal": 15,
+      "source_field": "日前全电量电费",
+      "limit": "0.0001"
+    },
+    "P": {
+      "ordinal": 16,
+      "source_field": "实时市场偏差电量",
+      "limit": "该户调整电量合计"
+    },
+    "Q": {
+      "ordinal": 17,
+      "source_field": "实时偏差电量电费",
+      "limit": "该户调整电量 × 实时均价"
+    },
+    "R": {
+      "ordinal": 18,
+      "source_field": "滚撮买入量",
+      "limit": "0.0001"
+    },
+    "S": {
+      "ordinal": 19,
+      "source_field": "滚撮买入加权价",
+      "limit": "±0.01"
+    },
+    "T": {
+      "ordinal": 20,
+      "source_field": "滚撮卖入量",
+      "limit": "0.0001"
+    },
+    "U": {
+      "ordinal": 21,
+      "source_field": "滚撮卖入加权价",
+      "limit": "±0.05"
+    },
+    "V": {
+      "ordinal": 22,
+      "source_field": "中长期合约电量（含省间省内绿电）",
+      "limit": "0.0001"
+    },
+    "W": {
+      "ordinal": 23,
+      "source_field": "合约差价电费",
+      "limit": "±10 元/户"
+    },
+    "X": {
+      "ordinal": 24,
+      "source_field": "中长期交易加权均价",
+      "limit": "0.0001"
+    },
+    "Y": {
+      "ordinal": 25,
+      "source_field": "中长期净合约电量",
+      "limit": "0.0001"
+    },
+    "Z": {
+      "ordinal": 26,
+      "source_field": "中长期交易合同签约比例",
+      "limit": "±0.002"
+    },
+    "AA": {
+      "ordinal": 27,
+      "source_field": "年度交易净合约电量",
+      "limit": "0.0001"
+    },
+    "AB": {
+      "ordinal": 28,
+      "source_field": "年度交易合同签约比例",
+      "limit": "±0.002"
+    },
+    "AC": {
+      "ordinal": 29,
+      "source_field": "月度交易均价",
+      "limit": "0.0001"
+    },
+    "AD": {
+      "ordinal": 30,
+      "source_field": "整体现货电量电费",
+      "limit": "单值 ±0.02"
+    },
+    "AE": {
+      "ordinal": 31,
+      "source_field": "整体合约电量电费",
+      "limit": "单值 ±0.01"
+    },
+    "AF": {
+      "ordinal": 32,
+      "source_field": "日前实时合约费用",
+      "limit": "单值 ±200 元"
+    },
+    "AG": {
+      "ordinal": 33,
+      "source_field": "调节资金",
+      "limit": "单值 ±200 元"
+    },
+    "AH": {
+      "ordinal": 34,
+      "source_field": "返还比例",
+      "limit": "±0.000001"
+    },
+    "AI": {
+      "ordinal": 35,
+      "source_field": "中长期曲线偏差损益调节机制电量",
+      "limit": "0.0001"
+    },
+    "AJ": {
+      "ordinal": 36,
+      "source_field": "中长期曲线偏差损益调节机制电费",
+      "limit": "±0.01"
+    },
+    "AK": {
+      "ordinal": 37,
+      "source_field": "用电超额获利回收费用",
+      "limit": "±0.01"
+    },
+    "AL": {
+      "ordinal": 38,
+      "source_field": "超额获利返还",
+      "limit": "单户 ≤20 元，合计=0"
+    },
+    "AM": {
+      "ordinal": 39,
+      "source_field": "日前实时偏差收益回收费用",
+      "limit": "该户调整电量 × 价差"
+    },
+    "AN": {
+      "ordinal": 40,
+      "source_field": "日前实时返还费用",
+      "limit": "单户 ≤池子×误差，合计跟随 38"
+    },
+    "AO": {
+      "ordinal": 41,
+      "source_field": "用电侧年度签约比例偏差收益回收费用",
+      "limit": "不设（同源取数）"
+    },
+    "AP": {
+      "ordinal": 42,
+      "source_field": "年度签约比例偏差收益回收费用返还",
+      "limit": "不设（同源取数）"
+    },
+    "AQ": {
+      "ordinal": 43,
+      "source_field": "省间绿电合同电量",
+      "limit": "0.0001"
+    },
+    "AR": {
+      "ordinal": 44,
+      "source_field": "省间绿电环境权益电量（三取小）",
+      "limit": "不设（同源取数）"
+    },
+    "AS": {
+      "ordinal": 45,
+      "source_field": "省间绿电环境权益电费（三取小）",
+      "limit": "不设（同源取数）"
+    },
+    "AT": {
+      "ordinal": 46,
+      "source_field": "省内绿电合同电量",
+      "limit": "0.0001"
+    },
+    "AU": {
+      "ordinal": 47,
+      "source_field": "省内绿电环境权益电量（三取小）",
+      "limit": "不设（同源取数）"
+    },
+    "AV": {
+      "ordinal": 48,
+      "source_field": "省内绿电环境权益电费（三取小）",
+      "limit": "不设（同源取数）"
+    },
+    "AW": {
+      "ordinal": 49,
+      "source_field": "环境权益偏差补偿电量",
+      "limit": "不设（同源取数）"
+    },
+    "AX": {
+      "ordinal": 50,
+      "source_field": "环境权益偏差补偿电费",
+      "limit": "不设（同源取数）"
+    },
+    "AY": {
+      "ordinal": 51,
+      "source_field": "追退补电量",
+      "limit": "不设（同源取数）"
+    },
+    "AZ": {
+      "ordinal": 52,
+      "source_field": "追退补电费",
+      "limit": "不设（同源取数）"
+    },
+    "BA": {
+      "ordinal": 53,
+      "source_field": "24 年追退补考核费用",
+      "limit": "不设（同源取数）"
+    },
+    "BB": {
+      "ordinal": 54,
+      "source_field": "绿电追退补电量",
+      "limit": "不设（同源取数）"
+    },
+    "BC": {
+      "ordinal": 55,
+      "source_field": "绿电追退补电费",
+      "limit": "不设（同源取数）"
+    },
+    "BD": {
+      "ordinal": 56,
+      "source_field": "绿电环境权益退补（省内）",
+      "limit": "不设（同源取数）"
+    },
+    "BE": {
+      "ordinal": 57,
+      "source_field": "绿电环境权益退补（省间）",
+      "limit": "不设（同源取数）"
+    },
+    "BF": {
+      "ordinal": 58,
+      "source_field": "机制电费退补",
+      "limit": "不设（同源取数）"
+    },
+    "BG": {
+      "ordinal": 59,
+      "source_field": "绿电环境权益退补（省内）（当月）",
+      "limit": "不设（同源取数）"
+    },
+    "BH": {
+      "ordinal": 60,
+      "source_field": "日前退补",
+      "limit": "不设（同源取数）"
+    },
+    "BI": {
+      "ordinal": 61,
+      "source_field": "实时退补",
+      "limit": "不设（同源取数）"
+    },
+    "BJ": {
+      "ordinal": 62,
+      "source_field": "日前实时偏差回收退补",
+      "limit": "不设（同源取数）"
+    },
+    "BK": {
+      "ordinal": 63,
+      "source_field": "23 年偏差考核资金返还",
+      "limit": "不设（同源取数）"
+    },
+    "BL": {
+      "ordinal": 64,
+      "source_field": "绿电电能量退补（省内）",
+      "limit": "不设（同源取数）"
+    },
+    "BM": {
+      "ordinal": 65,
+      "source_field": "绿电电能量退补（省间）",
+      "limit": "不设（同源取数）"
+    },
+    "BN": {
+      "ordinal": 66,
+      "source_field": "超额获利回收退补",
+      "limit": "不设（同源取数）"
+    },
+    "BO": {
+      "ordinal": 67,
+      "source_field": "购电费（基础+返）",
+      "limit": "合计 ±150 万（逐户按调整电量反算）"
+    },
+    "BP": {
+      "ordinal": 68,
+      "source_field": "购电费（基础+环境）（不含退补）",
+      "limit": "不设"
+    },
+    "BQ": {
+      "ordinal": 69,
+      "source_field": "购电费（基础+环境+返）（依据）",
+      "limit": "不设"
+    },
+    "BR": {
+      "ordinal": 70,
+      "source_field": "购电均价（基础+返）",
+      "limit": "±0.15 元/MWh"
+    },
+    "BS": {
+      "ordinal": 71,
+      "source_field": "购电均价（基础+环境）（不含退补）",
+      "limit": "不设"
+    },
+    "BT": {
+      "ordinal": 72,
+      "source_field": "购电均价（基础+环境+返）（依据）",
+      "limit": "不设"
+    }
+  }
+}

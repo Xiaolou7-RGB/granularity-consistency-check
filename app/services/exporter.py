@@ -20,10 +20,10 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.services.algorithm_reference import algorithm_reference
-from app.services.approvals import DECISIONS, approval_summary
+from app.services.approvals import DECISIONS, REVIEWABLE_STATUSES, approval_summary
 from app.services.result_status import display_status, final_status
 from app.services.review_narrative import INDEPENDENT_METHODS, LOAD_FIELDS, PARAMETERS, REPORT_METHODS
-from app.storage.models import Result, Review, SourceFile, Subject, Task
+from app.storage.models import Result, Review, SourceFile, Subject, Task, Settlement, SettlementRun, TypeApproval
 
 SHEET_TITLE = '核对差异明细'
 HEADERS = ['主体编码', '市场主体', '结算月份', '颗粒度字段', '颗粒度位置', '当前结论',
@@ -47,6 +47,19 @@ def approved_report(engine, tid):
     # save_review takes the same row lock. Hold it until the response finishes so
     # a concurrent rejection cannot commit while this approved file is sent.
     with Session(engine) as session, session.begin():
+        relation = session.get(SettlementRun, tid)
+        if relation:
+            parent = session.scalar(select(Settlement).where(Settlement.id == relation.settlement_id).with_for_update())
+            approval = session.get(TypeApproval, tid)
+            if parent.current_task_id != tid or parent.phase != 'approved' or not approval or '不通过' in approval.decisions.values():
+                raise ValueError('本轮所有实际存在类型尚未审批通过')
+            from app.services.settlements import approval_scope
+            scope = approval_scope(session, parent)
+            if scope['issues'] or scope['snapshot'] != approval.snapshot:
+                raise ValueError('审批快照过期或结果不完整，停止导出')
+            from app.services.settlements import verify_snapshot
+            for source_file in session.scalars(select(SourceFile).where(SourceFile.task_id == tid)):
+                verify_snapshot(source_file.path, source_file.sha256)
         task = session.scalar(select(Task).where(Task.id == tid).with_for_update())
         if not task:
             raise ValueError('任务不存在')
@@ -156,6 +169,10 @@ def method_sentence(result, rule):
     column = rule['column']
     check = result.check_type
     level = (result.evidence or {}).get('level')
+    if check == 'inherited':
+        return '该列直接取自颗粒度表同名列，系统不重算，仅保留原值供追溯'
+    if (result.evidence or {}).get('schema') == 'sheet1-v2' and rule.get('calculation'):
+        return rule['calculation']
     if check == 'structure_identity' or (column == 'E' and level != '独立复算'):
         return '按主体编码找到同一主体的记录，逐一对照名称、类型、属性和结算月份是否一致'
     if check == 'structure_sequence':
@@ -239,8 +256,19 @@ def missing_sentence(result):
 def algorithm_sentence(result, rule, files, task, number_format):
     evidence = result.evidence or {}
     method = method_sentence(result, rule)
+    if display_status(result.status) == '无需复算':
+        return ('该列在说明书 v2 中为继承字段：直接取颗粒度表同名列，系统不重算，'
+                '也不生成核算值与差额；结论标记为「无需复算」，不进入一致/不一致统计和人工审批。')
+    if evidence.get('not_checked'):
+        return ('该字段按约定不核算：' + str(evidence.get('note') or '无取数来源')
+                + '；原表显示值仅作展示，不参与一致/不一致判定，结论按一致记录。')
+    if evidence.get('blank_report'):
+        text = '颗粒度表该格为空白，按本月无该项处理，本项未参与核验（结论按一致记录）'
+        if evidence.get('computed_but_blank'):
+            text += '；本次核算的参考值为' + str(evidence['computed_but_blank']) + '，未与原表比对'
+        return text + '。'
     if result.calculated is None:
-        if display_status(result.status) == '依据不足':
+        if evidence.get('comparison_unavailable') or display_status(result.status) == '不一致' and result.reason:
             candidate = evidence.get('candidate')
             head = ('已算出排查参考数，按规则不与本格原值直接比较，不生成核算值和差额。'
                     if candidate is not None else
@@ -250,11 +278,8 @@ def algorithm_sentence(result, rule, files, task, number_format):
                              '内容核对，不做数值计算') if p]
         return '，'.join(parts) + '。'
     level = evidence.get('level')
-    if method and len(method) <= 40:
-        tail = method
-    else:
-        tail = '按「厂商实现算法」的三步核算'
-    parts = [p for p in (source_sentence(result, evidence, files, task), tail) if p]
+    tail = method or '按「厂商实现算法」的三步核算'
+    parts = [p.rstrip('。') for p in (source_sentence(result, evidence, files, task), tail) if p]
     if '位小数' not in tail:
         precision = precision_sentence(evidence, number_format)
         if precision:
@@ -297,6 +322,13 @@ def approval_details(session, tid):
         if review.decision in DECISIONS:
             latest[review.result_id] = review
     result = {}
+    batch = session.get(TypeApproval, tid)
+    if batch:
+        subjects = {s.row: s.cells.get('D',{}).get('value') for s in session.scalars(select(Subject).where(Subject.task_id == tid))}
+        for r in session.scalars(select(Result).where(Result.task_id == tid)):
+            decision = batch.decisions.get(subjects.get(r.row))
+            if decision:
+                result[r.id] = (decision, batch.created_at + timedelta(hours=8) if decision == '通过' else None)
     for rid, review in latest.items():
         when = (review.created_at + timedelta(hours=8)) if review.decision == '通过' and review.created_at else None
         result[rid] = (review.decision, when)
@@ -356,10 +388,10 @@ def write_row(ws, index, values, number_format=NUMBER_FORMAT):
             cell.data_type = 's'
         cell.font = BODY_FONT
         cell.border = BORDER
-        horizontal, vertical = ('right', 'center') if column in (7, 8, 9) else (
-            ('center', 'center') if column in (3, 6, 12) else ('left', 'center'))
-        cell.alignment = Alignment(horizontal=horizontal, vertical=vertical, wrap_text=column in (2, 4, 5, 10, 11, 13))
-        if column in (7, 8, 9) and isinstance(value, (int, float)):
+        horizontal, vertical = ('right', 'center') if column in (8, 9, 10) else (
+            ('center', 'center') if column in (3, 6, 7, 13, 14) else ('left', 'center'))
+        cell.alignment = Alignment(horizontal=horizontal, vertical=vertical, wrap_text=column in (2, 4, 5, 11, 12))
+        if column in (8, 9, 10) and isinstance(value, (int, float)):
             cell.number_format = number_format
 
 
@@ -398,6 +430,8 @@ def build_rows(results, rules, subjects, files, task, approvals):
             difference = result.difference
         places, number_format = display_precision(result, subjects)
         decision, when = approvals.get(result.id, (None, None))
+        # 待审批的异常项不能写成“无需人工审批”，否则导出与页面审批进度不一致。
+        approval_label = decision or ('待审批' if result.status in REVIEWABLE_STATUSES else '无需人工审批')
         rows.append([
             result.code or (subject.code if subject else ''),
             subject.name if subject else '',
@@ -405,7 +439,7 @@ def build_rows(results, rules, subjects, files, task, approvals):
             rule['name'],
             f'{result.sheet}!{result.column}{result.row}',
             final_status(result.status, decision),
-            decision or '无需人工审批',
+            approval_label,
             shown_value(result.reported, places),
             shown_value(result.calculated, places),
             shown_value(difference, places),
