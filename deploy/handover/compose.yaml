@@ -1,0 +1,52 @@
+services:
+  db:
+    image: ${HANDOVER_DB_IMAGE}
+    platform: linux/amd64
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: granularity
+      MYSQL_USER: granularity
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Run Start.cmd first}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Run Start.cmd first}
+      TZ: Asia/Shanghai
+    volumes:
+      - db_data:/var/lib/mysql
+      - ./project/deploy/init-test-db.sql:/docker-entrypoint-initdb.d/02-test.sql:ro
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_ai_ci"]
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_ROOT_PASSWORD mysqladmin ping -h 127.0.0.1 -uroot --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+  app:
+    image: ${HANDOVER_APP_IMAGE}
+    platform: linux/amd64
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: mysql+pymysql://granularity:${MYSQL_PASSWORD}@db:3306/granularity?charset=utf8mb4
+      TEST_DATABASE_URL: mysql+pymysql://granularity:${MYSQL_PASSWORD}@db:3306/granularity_test?charset=utf8mb4
+      DATA_DIR: /app/data
+      AI_PROVIDER: ollama
+      OLLAMA_MODEL: ""
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+    volumes:
+      - app_data:/app/data
+      - ./inputs:/handover/inputs:ro
+      - ./baseline:/handover/baseline:ro
+      - ./delivery.json:/handover/delivery.json:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).read()"]
+      interval: 5s
+      timeout: 8s
+      retries: 60
+      start_period: 20s
+volumes:
+  db_data:
+  app_data:
