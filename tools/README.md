@@ -24,7 +24,7 @@
 | `acceptance.py`、`acceptance_legacy.py` | 新 / 旧五步流程的 HTTP + MySQL 全流程验收 |
 | `verify_delivery.py` | 与源机器逐项比对业务结果，不写库 |
 | `verify_audit.py` | 对账 8 条公式异议，重扫约 17 万行负荷并对照已落库结果 |
-| `verify_browser_v2.py`、`verify_versions_v2.py`、`verify_deepseek_service.py`、`persistence_check.py` | 浏览器、规则版本、DeepSeek 连通、持久化各自的小检查 |
+| `verify_versions_v2.py`、`verify_deepseek_service.py`、`persistence_check.py` | 规则版本、DeepSeek 连通、持久化各自的小检查 |
 | `write_report.py`、`write_report_legacy.py` | 由实测输出生成验收报告，不虚构数据 |
 | `app_processes.py` | 只列本工作区的服务进程 |
 
