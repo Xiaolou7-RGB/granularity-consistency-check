@@ -15,6 +15,7 @@ __pycache__/
 /_*.json
 /_*.txt
 /tools/_*.py
+/tools/_scratch/
 /build_report.py
 /verify_o_tmp.py
 /.dcol.txt
