@@ -139,11 +139,23 @@ def json_safe(v):
     return v
 
 def import_task(engine, tid, paths, directory, update, *, month=None, persist=True):
-    started=time.perf_counter()
-    catalog=json.loads((directory/'rules.json').read_text(encoding='utf-8'))
-    options=catalog.get('conditions',{})
+    from app.services.load_store import publication, UnorderedRows
     if month is None:
-        with Session(engine) as s:month=s.get(Task,tid).month
+        with Session(engine) as session: month=session.get(Task,tid).month
+    catalog=json.loads((directory/'rules.json').read_text(encoding='utf-8'))
+    if persist and settings.shared_load and 'report' in paths:
+        try:
+            with publication(engine,tid,paths,catalog,month) as store:
+                return _import(engine,tid,paths,directory,update,month,persist,catalog,store)
+        except UnorderedRows:
+            pass  # Preserve legacy sorting and duplicate-row errors.
+    return _import(engine,tid,paths,directory,update,month,persist,catalog,None)
+
+
+def _import(engine,tid,paths,directory,update,month,persist,catalog,store):
+    from app.services.load_store import Writer
+    started=time.perf_counter()
+    options=catalog.get('conditions',{})
     subjects=[]; totals=[]; header={}
     with Excel(paths['report']) if 'report' in paths else nullcontext() as wb:
         if wb is None:
@@ -157,12 +169,56 @@ def import_task(engine, tid, paths, directory, update, *, month=None, persist=Tr
                 subjects.append(dict(task_id=tid,sheet='sheet1',row=n,code=str(value(row,'B') or ''),name=str(value(row,'C') or ''),cells=encode_cells(row,include_number_format=True)))
     conflicts=check_report_headers(catalog['rules'],header) if 'report' in paths else []
     if conflicts:raise ValueError('report/sheet1 字段冲突：'+str(conflicts))
+    from app.storage.models import LoadSnapshot
+    from app.services.load_store import encode,unpack
+    if isinstance(store,LoadSnapshot):
+        cached = unpack(store.payload,store.version)
+        load_diag,clues = cached['load'],cached['clues']
+        aggregates = restore(cached['subjects'],options)
+    else:
+        aggregates,load_diag,clues = parse_load(engine,tid,paths,update,month,persist,options,store)
+        if isinstance(store,Writer):
+            # Capture before computation, which can populate defaultdict entries.
+            subjects_data = {c:{**vars(agg),'identities':sorted(agg.identities)} for c,agg in aggregates.items()}
+            store.finish(encode(dict(subjects=subjects_data,load=load_diag,clues=clues)),load_diag['records'])
+    counts=Counter(s['code'] for s in subjects)
+    diag=dict(schema='sheet1-v2',month=month,conditions=options,catalog=catalog,market_scope_confirmed=options.get('market_scope_confirmed',False),
+              source_files={r:dict(sha256=fingerprint(p),name=p.name) for r,p in paths.items()},rule_version=catalog['version'],rule_count=72,
+              header_mismatches=conflicts,report=dict(subjects=len(subjects),unique_codes=len(counts),columns=72,cells=len(subjects)*72,total_rows=totals,
+              duplicate_codes={c:[s['row'] for s in subjects if s['code']==c] for c,n in counts.items() if n>1}),
+              load=load_diag,
+              missing_load_subjects=[{k:s[k] for k in ('row','code','name')} for s in subjects if s['code'] not in aggregates],
+              parameter_clues=clues,timings={'load_report_seconds':round(time.perf_counter()-started,3)})
+    if subjects and persist:
+        with engine.begin() as conn:conn.execute(insert(Subject),subjects)
+    (directory/'diagnostics.json').write_text(json.dumps(diag,ensure_ascii=False,indent=2),encoding='utf-8')
+    return subjects,aggregates,options,[],None,diag
+
+
+def restore(subjects,options):
+    # JSON preserves input order. Only sums and metrics contain Decimal values.
+    aggregates=defaultdict(lambda:Aggregate(options))
+    for code, data in subjects.items():
+        agg=aggregates[code]
+        for field in ('sums','metrics'):
+            getattr(agg,field).update((k,D(v)) for k,v in data[field].items())
+        for field in ('missing','metric_missing','pair_blank','pair_single','samples'):
+            getattr(agg,field).update(data[field])
+        agg.rows=data['rows']
+        agg.identities={tuple(v) for v in data['identities']}
+    return aggregates
+
+
+def parse_load(engine,tid,paths,update,month,persist,options,store):
+    from app.services.load_store import Writer
     aggregates=defaultdict(lambda:Aggregate(options)); keys=defaultdict(lambda:defaultdict(list))
     months=Counter();cross=[];invalid=[];names=defaultdict(set); fingerprints={}; duplicate_conflicts=[]
     batch=[];records=0;load_header={};clues={}
     def flush():
         if batch:
-            if persist:
+            if isinstance(store,Writer):
+                store.add(batch)
+            elif persist and store is None:
                 with engine.begin() as conn:conn.execute(insert(Interval),batch)
             batch.clear()
     with localcontext() as ctx, Excel(paths['load']) as wb:
@@ -191,9 +247,10 @@ def import_task(engine, tid, paths, directory, update, *, month=None, persist=Tr
             if (code,key) in fingerprints and fingerprints[code,key]!=digest:duplicate_conflicts.append(dict(code=code,rows=keys[code][key].copy()))
             fingerprints[code,key]=digest
             aggregates[code].add(n,row);records+=1
-            batch.append(dict(task_id=tid,role='load',sheet='汇总',row=n,code=code,settlement_day=key[0],slot=key[1],cells=encode_cells(row),
-                              **{f:exact_db(value(row,c)) if source_number(row,c) else None for f,c in [('q_da','Y'),('q_rt','AA'),('p_da','Z'),('p_rt','AB')]}))
-            if len(batch)>=500:flush()
+            if persist:
+                batch.append(dict(task_id=tid,role='load',sheet='汇总',row=n,code=code,settlement_day=key[0],slot=key[1],cells=encode_cells(row),
+                                  **{f:exact_db(value(row,c)) if source_number(row,c) else None for f,c in [('q_da','Y'),('q_rt','AA'),('p_da','Z'),('p_rt','AB')]}))
+                if len(batch)>=500:flush()
             if records%10000==0:update(f'load {records}')
     flush()
     if 'report' not in paths and not records:
@@ -203,16 +260,5 @@ def import_task(engine, tid, paths, directory, update, *, month=None, persist=Tr
     if any(load_header.get(c)!=v for c,v in required.items()):raise ValueError('load/汇总 字段映射不匹配：'+str(required))
     expected=set(calendar_slots(month)); bad={c:q for c,k in keys.items() if any((q:=quality(k,expected)).values())}
     for item in invalid:bad.setdefault(item['code'],{}).setdefault('invalid',[]).append(item)
-    counts=Counter(s['code'] for s in subjects)
-    diag=dict(schema='sheet1-v2',month=month,conditions=options,catalog=catalog,market_scope_confirmed=options.get('market_scope_confirmed',False),
-              source_files={r:dict(sha256=fingerprint(p),name=p.name) for r,p in paths.items()},rule_version=catalog['version'],rule_count=72,
-              header_mismatches=conflicts,report=dict(subjects=len(subjects),unique_codes=len(counts),columns=72,cells=len(subjects)*72,total_rows=totals,
-              duplicate_codes={c:[s['row'] for s in subjects if s['code']==c] for c,n in counts.items() if n>1}),
-              load=dict(subjects=len(aggregates),records=records,unique_keys=sum(len(k) for k in keys.values()),quality_failures=bad,headers=load_header,
-                        records_by_month=dict(months),cross_month_rows=cross,duplicate_conflicts=duplicate_conflicts,invalid=invalid),
-              missing_load_subjects=[{k:s[k] for k in ('row','code','name')} for s in subjects if s['code'] not in aggregates],
-              parameter_clues=clues,timings={'load_report_seconds':round(time.perf_counter()-started,3)})
-    if subjects and persist:
-        with engine.begin() as conn:conn.execute(insert(Subject),subjects)
-    (directory/'diagnostics.json').write_text(json.dumps(diag,ensure_ascii=False,indent=2),encoding='utf-8')
-    return subjects,aggregates,options,[],None,diag
+    return aggregates,dict(subjects=len(aggregates),records=records,unique_keys=sum(len(k) for k in keys.values()),quality_failures=bad,headers=load_header,
+                        records_by_month=dict(months),cross_month_rows=cross,duplicate_conflicts=duplicate_conflicts,invalid=invalid),clues

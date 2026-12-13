@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
-from sqlalchemy import String, Integer, DateTime, JSON, Text, Numeric, ForeignKey, UniqueConstraint, Index
+from sqlalchemy import LargeBinary, String, Integer, DateTime, JSON, Text, Numeric, ForeignKey, UniqueConstraint, Index
+from sqlalchemy.dialects.mysql import LONGBLOB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 def utcnow(): return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -139,3 +140,30 @@ class TypeApproval(Base):
     scope: Mapped[dict] = mapped_column(JSON)
     operator: Mapped[str] = mapped_column(String(100))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+class LoadSnapshot(Base):
+    __tablename__ = 'load_snapshots'
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    settlement_id: Mapped[str] = mapped_column(ForeignKey('settlements.id', ondelete='CASCADE'), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    records: Mapped[int] = mapped_column(Integer)
+    digest: Mapped[str] = mapped_column(String(64))
+    payload: Mapped[bytes] = mapped_column(LargeBinary().with_variant(LONGBLOB(), "mysql"))
+
+
+class LoadBlock(Base):
+    __tablename__ = 'load_blocks'
+    __table_args__ = (Index('ix_load_day', 'snapshot', 'code', 'day', 'first'),)
+    snapshot: Mapped[str] = mapped_column(ForeignKey('load_snapshots.key', ondelete='CASCADE'),primary_key=True)
+    first: Mapped[int] = mapped_column(Integer, primary_key=True)
+    code: Mapped[str] = mapped_column(String(100))
+    day: Mapped[str] = mapped_column(String(10))
+    count: Mapped[int] = mapped_column(Integer)
+    digest: Mapped[str] = mapped_column(String(64))
+    payload: Mapped[bytes] = mapped_column(LargeBinary().with_variant(LONGBLOB(), "mysql"))
+
+
+class LoadReference(Base):
+    __tablename__ = 'load_references'
+    task_id: Mapped[str] = mapped_column(ForeignKey('settlement_runs.task_id', ondelete='CASCADE'),primary_key=True)
+    snapshot: Mapped[str] = mapped_column(ForeignKey('load_snapshots.key'))

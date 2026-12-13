@@ -100,6 +100,9 @@ class Computation:
         self.month = diag['month']
         self.parameters = parameters
         self.cache = {}
+        self._pools = {}
+        self._locations = {}
+        self._market_rows = sum(len(v.rows) for v in self.aggregates.values())
         self._s0 = None
         self._report = {}
         for subject in subjects:
@@ -213,24 +216,29 @@ class Computation:
         evidence = dict(columns=list(columns), month=self.month,
                         limit_coefficient=str(CONST['limit_coefficient']))
         if market:
-            evidence.update(role='load', sheet='汇总', record_count=sum(len(v.rows) for v in self.aggregates.values()),
+            evidence.update(role='load', sheet='汇总', record_count=self._market_rows,
                             selection={'scope': 'all', 'month': self.month},
                             subject_count=len(self.aggregates))
             return evidence
         if view is not None:
-            segments = []
-            for row in view.rows:
-                if segments and row == segments[-1][1] + 1:
-                    segments[-1][1] = row
-                else:
-                    segments.append([row, row])
+            if code not in self._locations:
+                segments = []
+                for row in view.rows:
+                    if segments and row == segments[-1][1] + 1:
+                        segments[-1][1] = row
+                    else:
+                        segments.append([row, row])
+                self._locations[code] = (tuple(map(tuple,segments)), tuple(view.rows[:10]),
+                    tuple((q,len(rows)) for q,rows in view.pair_single.items() if rows),
+                    tuple((q,n) for q,n in view.pair_blank.items() if n))
+            segments, sample, singles, blanks = self._locations[code]
             evidence.update(role='load', sheet='汇总', record_count=len(view.rows),
                             selection={'code': code, 'month': self.month},
-                            source_rows=view.rows[:10], row_segments=segments)
-            single = {q: len(rows) for q, rows in view.pair_single.items() if rows}
+                            source_rows=list(sample), row_segments=[list(pair) for pair in segments])
+            single = dict(singles)
             if single:
                 evidence['single_missing_pairs'] = single
-            blank = {q: count for q, count in view.pair_blank.items() if count}
+            blank = dict(blanks)
             if blank:
                 evidence['blank_pairs'] = blank
                 evidence['blank_pair_note'] = '两侧都空白的合约视为本月无该笔交易，按求和口径计 0'
@@ -455,6 +463,11 @@ class Computation:
         return value.amount
 
     def pool(self, column):
+        if column in self._pools:
+            amount, failure = self._pools[column]
+            if failure:
+                raise ValueError(failure)
+            return amount
         total = D(0)
         reasons = []
         for code in self.aggregates:
@@ -464,7 +477,10 @@ class Computation:
             else:
                 total += value.amount
         if reasons:
-            raise ValueError(f'全省{column}合计不完整：' + '；'.join(dict.fromkeys(reasons)))
+            failure = f'全省{column}合计不完整：' + '；'.join(dict.fromkeys(reasons))
+            self._pools[column] = (None, failure)
+            raise ValueError(failure)
+        self._pools[column] = (total, None)
         return total
 
 

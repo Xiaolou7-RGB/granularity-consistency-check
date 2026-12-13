@@ -11,10 +11,44 @@ const pageSize=10;
 const phaseNames={load_uploaded:'负荷已上传',generating:'正在生成报表',generated:'生成完成',checking:'正在完整核对',checked:'核对完成',approved:'审批完成',rejected:'审批完成，存在不通过',failed:'计算失败',interrupted:'计算中断'};
 const time = value => value ? new Date(value + (/[zZ]|[+-]\d\d:\d\d$/.test(value)?'':'Z')).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})+' 北京时间' : '';
 async function api(path,options){const response=await fetch('/api'+path,options);const data=await response.json().catch(()=>({}));if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:'请求失败（'+response.status+'）');return data;}
-function clearCheckCache(){clearTimeout(checkSearchTimer);checkRequests.clear();}
+let generatedTimer, generatedPending, composing=false, detailToken=0;
+const generatedCache=new Map();
+function cancelGenerated(){
+  clearTimeout(generatedTimer);
+  generatedPending?.controller.abort();
+  generatedPending=null;
+}
+function generatedData(path){
+  if(generatedPending?.path===path)return generatedPending.promise;
+  cancelGenerated();
+  if(generatedCache.has(path))return Promise.resolve(generatedCache.get(path));
+  const controller=new AbortController();
+  const promise=api(path,{signal:controller.signal}).then(data=>{
+    if(!controller.signal.aborted){
+      if(new TextEncoder().encode(JSON.stringify(data)).length<=512*1024)generatedCache.set(path,data);
+      if(generatedCache.size>8)generatedCache.delete(generatedCache.keys().next().value);
+    }
+    return data;
+  }).finally(()=>{if(generatedPending?.controller===controller)generatedPending=null;});
+  generatedPending={path,controller,promise};
+  return promise;
+}
+function scheduleGenerated(e){
+  ++serial;
+  cancelGenerated();
+  if(composing||e?.isComposing)return;
+  generatedTimer=setTimeout(()=>{
+    if(step===2&&settlement){generatedPage=0;renderGenerated().catch(error);}
+  },180);
+}
+function clearCheckCache(){cancelGenerated();generatedCache.clear();composing=false;clearTimeout(checkSearchTimer);checkRequests.clear();}
 function checkData(path){
   if(checkRequests.has(path)) return checkRequests.get(path);
-  const pending=api(path).catch(e=>{if(checkRequests.get(path)===pending)checkRequests.delete(path);throw e;});
+  const pending=api(path).then(data=>{
+    if(checkRequests.get(path)===pending&&new TextEncoder().encode(JSON.stringify(data)).length>512*1024)
+      checkRequests.delete(path);
+    return data;
+  }).catch(e=>{if(checkRequests.get(path)===pending)checkRequests.delete(path);throw e;});
   checkRequests.set(path,pending);
   // Bounded to this page session; task, run, filters and page are in the URL.
   if(checkRequests.size>32) checkRequests.delete(checkRequests.keys().next().value);
@@ -31,7 +65,7 @@ function scheduleCheckSearch(){
   clearTimeout(checkSearchTimer);++serial;
   checkSearchTimer=setTimeout(()=>{checkPage=0;renderCheckView().catch(error);},180);
 }
-function error(e){$('error').hidden=false;$('error').textContent=e.message;}
+function error(e){if(e.name==='AbortError')return;$('error').hidden=false;$('error').textContent=e.message;}
 function bind(id,handler,event='click'){$(id).addEventListener(event,e=>Promise.resolve(handler(e)).catch(error));}
 function button(text,handler){const b=el('button',text);b.type='button';b.addEventListener('click',()=>Promise.resolve(handler()).catch(error));return b;}
 function link(text,kind,targetRun=''){const a=el('a',text,'button');a.href='/api/settlements/'+settlement.id+'/exports/'+kind+(targetRun?'?run='+encodeURIComponent(targetRun):'');a.download='';return a;}
@@ -241,14 +275,58 @@ function table(headers,rows,className=''){const t=el('table',null,className),hea
 function pager(id,page,total,change,unit='项'){const max=Math.max(1,Math.ceil(total/pageSize));$(id).replaceChildren(el('span',`共 ${total} ${unit} · 第 ${page+1} / ${max} 页`));const prev=button('上一页',()=>change(page-1)),next=button('下一页',()=>change(page+1));prev.disabled=page===0;next.disabled=page+1>=max;$(id).append(prev,next);}
 function base(){return '/settlements/'+settlement.id;}
 async function history(){const data=await api('/settlements');$('history').replaceChildren(new Option('新建结算任务',''),...data.map(s=>new Option(s.month+' · '+time(s.created_at)+' · '+phaseNames[s.phase],s.id)));$('history').value=settlement?.id||'';}
-function reset(){clearTimeout(timer);clearCheckCache();++serial;settlement=null;run='';column='';pendingSubmit=null;approval=null;sessionStorage.removeItem('settlementId');$('prepare').reset();$('month').disabled=false;$('prepare').querySelectorAll('input,button').forEach(n=>n.disabled=false);$('progress').hidden=true;$('retry').hidden=true;$('error').hidden=true;$('history').value='';$('spot').textContent='待生成';$('taskMenu').open=false;fileState();location.hash='';showStep(1);}
+function reset(){stopPolling();clearCheckCache();++serial;settlement=null;run='';column='';pendingSubmit=null;approval=null;sessionStorage.removeItem('settlementId');$('prepare').reset();$('month').disabled=false;$('prepare').querySelectorAll('input,button').forEach(n=>n.disabled=false);$('progress').hidden=true;$('retry').hidden=true;$('error').hidden=true;$('history').value='';$('spot').textContent='待生成';$('taskMenu').open=false;fileState();location.hash='';showStep(1);}
 function maxStep(){return settlement?Math.max(settlement.step,settlement.phase==='checked'?4:settlement.phase==='generated'?3:0):1;}
-async function select(id){clearTimeout(timer);clearCheckCache();const request=++serial;const selected=await api('/settlements/'+id);if(request!==serial)return;settlement=selected;sessionStorage.setItem('settlementId',id);$('history').value=id;$('taskMenu').open=false;run='';column='';approval=null;generatedPage=checkPage=0;const requested=Number(location.hash.slice(1));await showStep(requested>=1&&requested<=maxStep()?requested:settlement.step);poll();}
-async function showStep(next){if(next>1&&!settlement)return;if(next===2&&['load_uploaded','generating'].includes(settlement.phase))return;if(next>=4&&!['checked','approved','rejected'].includes(settlement.phase))return;if(next===5&&!['approved','rejected'].includes(settlement.phase))return;step=next;location.hash=String(next);for(let i=1;i<=5;i++)$('stage'+i).hidden=i!==next;document.querySelectorAll('[data-step]').forEach(b=>{b.removeAttribute('aria-current');if(Number(b.dataset.step)===next)b.setAttribute('aria-current','step');b.dataset.complete=String(Boolean(settlement&&Number(b.dataset.step)<settlement.step));b.disabled=Number(b.dataset.step)>maxStep();});$('month').disabled=Boolean(settlement);if(settlement)$('month').value=settlement.month;$('workflowState').textContent=settlement?phaseNames[settlement.phase]:'生成报表 · 核对';$('error').hidden=true;if(next===1)renderPrep();if(next===2)await renderGenerated();if(next===3)await renderChecks();if(next===4)await renderApproval();if(next===5)renderDone();}
+async function select(id){stopPolling();clearCheckCache();const request=++serial;pendingSubmit=null;const selected=await api('/settlements/'+id);if(request!==serial)return;settlement=selected;sessionStorage.setItem('settlementId',id);$('history').value=id;$('taskMenu').open=false;run='';column='';approval=null;generatedPage=checkPage=0;const requested=Number(location.hash.slice(1));await showStep(requested>=1&&requested<=maxStep()?requested:settlement.step);poll();}
+async function showStep(next){if(next>1&&!settlement)return;if(next===2&&['load_uploaded','generating'].includes(settlement.phase))return;if(next>=4&&!['checked','approved','rejected'].includes(settlement.phase))return;if(next===5&&!['approved','rejected'].includes(settlement.phase))return;++detailToken;step=next;location.hash=String(next);for(let i=1;i<=5;i++)$('stage'+i).hidden=i!==next;document.querySelectorAll('[data-step]').forEach(b=>{b.removeAttribute('aria-current');if(Number(b.dataset.step)===next)b.setAttribute('aria-current','step');b.dataset.complete=String(Boolean(settlement&&Number(b.dataset.step)<settlement.step));b.disabled=Number(b.dataset.step)>maxStep();});$('month').disabled=Boolean(settlement);if(settlement)$('month').value=settlement.month;$('workflowState').textContent=settlement?phaseNames[settlement.phase]:'生成报表 · 核对';$('error').hidden=true;if(next===1)renderPrep();if(next===2)await renderGenerated();if(next===3)await renderChecks();if(next===4)await renderApproval();if(next===5)renderDone();}
 function fileState(){const file=$('load').files[0];const ready=Boolean(settlement&&!['load_uploaded','generating','failed','interrupted'].includes(settlement.phase));$('loadCard').classList.toggle('is-selected',Boolean(file||settlement));$('loadCard').classList.toggle('is-ready',ready);$('loadMeta').textContent=settlement?settlement.load_name:file?file.name:'上传包含「汇总」页签的 .xlsx 工作簿';$('loadState').textContent=settlement?(ready?'已生成':phaseNames[settlement.phase]):file?'已选择':'待上传';}
 function renderPrep(){fileState();if(!settlement)return;$('month').value=settlement.month;$('annual').value=settlement.conditions.annual_reference_price;$('monthly').value=settlement.conditions.monthly_reference_price;$('spot').textContent=settlement.spot_reference_price||'待生成';$('prepare').querySelectorAll('input,button').forEach(n=>n.disabled=true);const busy=['load_uploaded','generating','checking','failed','interrupted'].includes(settlement.phase);$('progress').hidden=!busy;const progress=(settlement.progress?.message||'').replace(/^load (\d+)$/,'已读取 $1 条负荷记录');$('progress').textContent=[phaseNames[settlement.phase],progress,settlement.error].filter(Boolean).join(' · ');$('retry').hidden=!['failed','interrupted'].includes(settlement.phase)||Boolean(settlement.current_task_id);}
-function poll(){clearTimeout(timer);if(!settlement||!['generating','checking','load_uploaded'].includes(settlement.phase))return;const id=settlement.id;timer=setTimeout(async()=>{try{const data=await api('/settlements/'+id);if(settlement?.id!==id)return;const previous=settlement.phase;settlement=data;if(previous!==data.phase){await showStep(data.step);await history();}else if(step===1)renderPrep();else if(step===3)$('checking').textContent=phaseNames[data.phase]+' · '+(data.progress?.message||'');poll();}catch(e){error(e);poll();}},1400);}
-async function renderGenerated(){const request=++serial;const params=new URLSearchParams({search:$('generatedSearch').value,subject_type:$('generatedType').value,offset:generatedPage*pageSize,limit:pageSize});const data=await api(base()+'/generated?'+params);if(request!==serial||step!==2)return;$('generatedStats').replaceChildren(...[['主体数',data.stats.subjects],['字段数',data.stats.fields],['已生成单元格',data.stats.available],['暂未计算单元格',data.stats.unavailable],['数据异常主体',data.stats.anomalous_subjects]].map(([caption,n])=>{const d=el('div',null,'stat');d.append(el('strong',n),el('span',caption));return d;}));$('spot').textContent=value(data.spot_reference_price);$('generatedScope').textContent='当前筛选 '+data.total+' 个主体';$('generatedExport').href='/api'+base()+'/exports/generated';const headers=data.columns.map(r=>{const d=el('div');d.append(el('strong',r.column+' · '+r.name),el('small',r.unit));return d;});const rows=data.items.map(s=>data.columns.map(r=>{const c=s.cells[r.column],b=button(c.display_value,()=>showDetail(r.column+' · '+r.name,[el('p',s.name+' · '+s.code),el('p','生成值：'+c.display_value+(c.unit?' '+c.unit:'')),el('p',c.reason||'根据本次负荷快照及任务参数生成'),el('p','缺少输入：'+(c.dependencies.join('、')||'无')),textPart('来源位置与证据',JSON.stringify(c.evidence,null,2)),textPart('计算公式',c.formula),el('p','规则版本：'+c.rule_version)]));b.className='cell'+(c.value_text==null?' missing':'');return b;}));const grid=table(headers,rows,'generated-table');for(const tr of grid.querySelectorAll('tr')){tr.children[1].classList.add('fixed-code');tr.children[2].classList.add('fixed-name');}$('generatedGrid').replaceChildren(grid);pager('generatedPager',generatedPage,data.total,p=>{generatedPage=p;return renderGenerated();});}
+let polling;
+function stopPolling(){
+  clearTimeout(timer);
+  polling?.abort();
+  polling=null;
+}
+function poll(){
+  stopPolling();
+  if(!settlement||!['generating','checking','load_uploaded'].includes(settlement.phase))return;
+  const id=settlement.id, controller=new AbortController();
+  const {signal}=controller;
+  polling=controller;
+  timer=setTimeout(async()=>{
+    try{
+      const path='/settlements/'+id;
+      const data=await api(path+'/progress',{signal});
+      if(signal.aborted||settlement?.id!==id)return;
+      if(settlement.phase!==data.phase||settlement.current_task_id!==data.current_task_id){
+        const full=await api(path,{signal});
+        if(signal.aborted||settlement?.id!==id)return;
+        settlement=full;
+        await showStep(full.step);
+        if(!signal.aborted)await history();
+      }else{
+        Object.assign(settlement,data);
+        if(step===1)renderPrep();
+        else if(step===3)$('checking').textContent=phaseNames[data.phase]+' · '+(data.progress?.message||'');
+      }
+    }catch(e){if(!signal.aborted)error(e);}
+    if(!signal.aborted)poll();
+  },1400);
+}
+async function renderGenerated(){const request=++serial;const params=new URLSearchParams({search:$('generatedSearch').value,subject_type:$('generatedType').value,offset:generatedPage*pageSize,limit:pageSize,compact:true});clearTimeout(generatedTimer);
+let data;
+try{data=await generatedData(base()+'/generated?'+params);}
+catch(e){if(e.name==='AbortError'||request!==serial||step!==2)return;throw e;}
+if(request!==serial||step!==2)return;$('generatedStats').replaceChildren(...[['主体数',data.stats.subjects],['字段数',data.stats.fields],['已生成单元格',data.stats.available],['暂未计算单元格',data.stats.unavailable],['数据异常主体',data.stats.anomalous_subjects]].map(([caption,n])=>{const d=el('div',null,'stat');d.append(el('strong',n),el('span',caption));return d;}));$('spot').textContent=value(data.spot_reference_price);$('generatedScope').textContent='当前筛选 '+data.total+' 个主体';$('generatedExport').href='/api'+base()+'/exports/generated';const headers=data.columns.map(r=>{const d=el('div');d.append(el('strong',r.column+' · '+r.name),el('small',r.unit));return d;});const rows=data.items.map((s,index)=>data.columns.map(r=>{const cell=s.cells[r.column],b=button(cell.display_value,async()=>{
+  const token=++detailToken;
+  const detailParams=new URLSearchParams(params);
+  detailParams.delete('compact');
+  detailParams.set('offset',Number(params.get('offset'))+index);
+  detailParams.set('limit',1);
+  const full=await generatedData(base()+'/generated?'+detailParams);
+  if(step!==2||request!==serial||token!==detailToken||$('detail').open)return;
+  const c=full.items[0].cells[r.column];
+  showDetail(r.column+' · '+r.name,[el('p',s.name+' · '+s.code),el('p','生成值：'+c.display_value+(c.unit?' '+c.unit:'')),el('p',c.reason||'根据本次负荷快照及任务参数生成'),el('p','缺少输入：'+(c.dependencies.join('、')||'无')),textPart('来源位置与证据',JSON.stringify(c.evidence,null,2)),textPart('计算公式',c.formula),el('p','规则版本：'+c.rule_version)]);});b.className='cell'+(cell.value_text==null?' missing':'');return b;}));const grid=table(headers,rows,'generated-table');for(const tr of grid.querySelectorAll('tr')){tr.children[1].classList.add('fixed-code');tr.children[2].classList.add('fixed-name');}$('generatedGrid').replaceChildren(grid);pager('generatedPager',generatedPage,data.total,p=>{generatedPage=p;return renderGenerated();});}
 async function renderChecks() {
   if (!settlement) return;
   const pending = ['checking','failed','interrupted'].includes(settlement.phase);
@@ -343,9 +421,14 @@ function checkContext(data) {
     $('subjectSetDetails').dataset.task=data.task_id;
   }
 }
-async function checkDetail(r,tid,subject){const data=await api('/tasks/'+tid+'/results/'+r.id+'?include_algorithm=true&include_review=true');showDetail(r.column+' · '+data.rule.name,[...(subject?[el('p',subject.name+' · '+subject.code+' · '+(subject.subject_type||'未分类'))]:[]),el('p','原报表值：'+value(r.display.reported)+'\n核算值：'+value(r.display.calculated)+'\n差额（原值−核算值）：'+value(r.display.difference)),el('p','机器结论：'+r.display_status+' · '+r.verification_method),el('p',r.reason),el('p','人工审批：'+data.approval),...((data.paragraphs||[]).map(p=>el('p',typeof p==='string'?p:JSON.stringify(p)))),textPart('来源与计算证据',JSON.stringify(data.result.evidence,null,2)),textPart('计算公式',data.result.evidence.executed_formula||data.rule.formula),el('p',data.source_ref||'')]);}
+async function checkDetail(r,tid,subject){const token=serial,detail=++detailToken;const data=await api('/tasks/'+tid+'/results/'+r.id+'?include_algorithm=true&include_review=true');if(token!==serial||detail!==detailToken||step!==3||$('detail').open)return;showDetail(r.column+' · '+data.rule.name,[...(subject?[el('p',subject.name+' · '+subject.code+' · '+(subject.subject_type||'未分类'))]:[]),el('p','原报表值：'+value(r.display.reported)+'\n核算值：'+value(r.display.calculated)+'\n差额（原值−核算值）：'+value(r.display.difference)),el('p','机器结论：'+r.display_status+' · '+r.verification_method),el('p',r.reason),el('p','人工审批：'+data.approval),...((data.paragraphs||[]).map(p=>el('p',typeof p==='string'?p:JSON.stringify(p)))),textPart('来源与计算证据',JSON.stringify(data.result.evidence,null,2)),textPart('计算公式',data.result.evidence.executed_formula||data.rule.formula),el('p',data.source_ref||'')]);}
 async function renderApproval() {
-  approval = await api(base()+'/type-approvals');
+  const request=++serial;
+  approval=null;
+  $('submitApproval').disabled=true;
+  const current=await api(base()+'/type-approvals');
+  if(request!==serial||step!==4||current.task_id!==settlement?.current_task_id)return;
+  approval=current;
   $('approvalMeta').textContent = settlement.month+' · 第 '+approval.run+' 轮 · 审批覆盖各类型全部主体与字段';
   $('approvalIssues').hidden = !approval.issues.length;
   $('approvalIssues').textContent = approval.issues.join('；');
@@ -400,13 +483,22 @@ function renderDone() {
   }
 }
 bind('prepare',async e=>{e.preventDefault();$('generate').disabled=true;try{const form=new FormData();form.append('month',$('month').value);form.append('load',$('load').files[0]);form.append('conditions',JSON.stringify({annual_reference_price:$('annual').value,monthly_reference_price:$('monthly').value}));const data=await api('/settlements',{method:'POST',body:form});await select(data.settlement_id);await history();}finally{if(!settlement)$('generate').disabled=false;}},'submit');
-bind('reportForm',async e=>{e.preventDefault();$('checkButton').disabled=true;try{const form=new FormData();form.append('report',$('report').files[0]);await api(base()+'/reports',{method:'POST',body:form});run='';await select(settlement.id);}finally{$('checkButton').disabled=settlement?.phase==='checking';}},'submit');
-bind('submitApproval',async()=>{const decisions={};for(const c of approval.cards){if(c.subjects){const input=document.querySelector('input[name="'+c.subject_type+'"]:checked');if(!input)throw new Error('请选择'+c.subject_type+'的审批决定');decisions[c.subject_type]=input.value;}}const payload={task_id:approval.task_id,snapshot:approval.snapshot,decisions};const preview=await api(base()+'/type-approvals/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});pendingSubmit={...payload,request_id:crypto.randomUUID()};$('confirmText').textContent=preview.confirmation+'，确认提交？';$('confirm').showModal();});
-bind('confirmSubmit',async()=>{$('confirmSubmit').disabled=true;try{await api(base()+'/type-approvals',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(pendingSubmit)});$('confirm').close();pendingSubmit=null;settlement=await api(base());await showStep(5);await history();}catch(e){$('confirm').close();throw e;}finally{$('confirmSubmit').disabled=false;}});
+bind('reportForm',async e=>{e.preventDefault();const owner=settlement.id;$('checkButton').disabled=true;try{const form=new FormData();form.append('report',$('report').files[0]);await api(base()+'/reports',{method:'POST',body:form});if(settlement?.id!==owner)return;run='';await select(owner);}finally{$('checkButton').disabled=settlement?.phase==='checking';}},'submit');
+let previewing=false;
+bind('submitApproval',async()=>{
+if(!approval||previewing)return;
+previewing=true;
+const token=serial;
+try{const decisions={};for(const c of approval.cards){if(c.subjects){const input=document.querySelector('input[name="'+c.subject_type+'"]:checked');if(!input)throw new Error('请选择'+c.subject_type+'的审批决定');decisions[c.subject_type]=input.value;}}const payload={task_id:approval.task_id,snapshot:approval.snapshot,decisions};const preview=await api(base()+'/type-approvals/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(token!==serial||step!==4||payload.task_id!==settlement?.current_task_id)return;pendingSubmit={...payload,request_id:crypto.randomUUID()};$('confirmText').textContent=preview.confirmation+'，确认提交？';$('confirm').showModal();}finally{previewing=false;}});
+bind('confirmSubmit',async()=>{const owner=settlement.id;if(!pendingSubmit||pendingSubmit.task_id!==settlement.current_task_id)return;$('confirmSubmit').disabled=true;try{await api(base()+'/type-approvals',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(pendingSubmit)});$('confirm').close();pendingSubmit=null;if(settlement?.id!==owner)return;const saved=await api(base());if(settlement?.id!==owner)return;settlement=saved;await showStep(5);await history();}catch(e){$('confirm').close();throw e;}finally{$('confirmSubmit').disabled=false;}});
 bind('cancelConfirm',()=>$('confirm').close());bind('closeDetail',()=>$('detail').close());bind('new',reset);bind('restart',reset);bind('refresh',async()=>{await history();if(settlement)await select(settlement.id);});bind('history',()=>{$('history').value?select($('history').value):reset();},'change');bind('retry',async()=>{await api(base()+'/generate',{method:'POST'});await select(settlement.id);});bind('toApproval',()=>showStep(4));bind('run',()=>{run=$('run').value;checkPage=0;return renderCheckView();},'change');bind('clearColumn',()=>{column='';checkPage=0;return renderCheckView();});
 bind('load',fileState,'change');
 bind('report',()=>{const file=$('report').files[0];$('reportMeta').textContent=file?file.name:'上传真实报表，与已保存的负荷数据重新完整核算';$('reportCard').classList.toggle('is-selected',Boolean(file));},'change');
-for(const id of ['generatedSearch','generatedType'])bind(id,()=>{generatedPage=0;return renderGenerated();},id.endsWith('Search')?'input':'change');for(const id of ['checkSearch','checkType'])bind(id,()=>{checkPage=0;return id==='checkSearch'?scheduleCheckSearch():renderCheckView();},id==='checkSearch'?'input':'change');
+bind('generatedSearch',scheduleGenerated,'input');
+bind('generatedSearch',()=>{composing=true;cancelGenerated();++serial;},'compositionstart');
+bind('generatedSearch',()=>{composing=false;scheduleGenerated();},'compositionend');
+bind('generatedType',()=>{generatedPage=0;return renderGenerated();},'change');
+for(const id of ['checkSearch','checkType'])bind(id,()=>{checkPage=0;return id==='checkSearch'?scheduleCheckSearch():renderCheckView();},id==='checkSearch'?'input':'change');
 bind('fieldSearch',()=>{if(view==='subjects')return;checkPage=0;return renderCheckView();},'input');
 document.querySelectorAll('[data-step],[data-go]').forEach(b=>b.addEventListener('click',()=>showStep(Number(b.dataset.step||b.dataset.go)).catch(error)));document.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>{view=b.dataset.view;column='';checkPage=0;renderCheckView().catch(error);}));
 (async()=>{await history();const id=sessionStorage.getItem('settlementId');if(id)await select(id);else await showStep(1);})().catch(error);

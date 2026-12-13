@@ -452,7 +452,7 @@ def build_rows(results, rules, subjects, files, task, approvals):
     return rows, formats
 
 
-def export(engine, tid):
+def export(engine, tid, *, output=None):
     directory = settings.data_dir / tid
     with Session(engine) as session:
         task = session.get(Task, tid)
@@ -489,7 +489,7 @@ def export(engine, tid):
     ws.page_setup.orientation = 'landscape'
     ws.page_setup.fitToWidth = 1
     ws.sheet_properties.pageSetUpPr.fitToPage = True
-    target = directory / f'结算核对差异明细_{month}.xlsx'
+    target = (output or directory) / f'结算核对差异明细_{month}.xlsx'
     wb.save(target)
     wb.close()
     return target, len(rows)

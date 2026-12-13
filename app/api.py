@@ -58,10 +58,9 @@ def ai_status():
 def export_task(tid:str,request:Request):
     from app.services.exporter import export
     with Session(request.app.state.engine) as s: task_or_404(s,tid)
-    try: path,count=export(request.app.state.engine,tid)
+    from app.services.downloads import download
+    try: return download(lambda output: export(request.app.state.engine,tid,output=output)[0])
     except ValueError as e: raise HTTPException(409,str(e))
-    return FileResponse(path,filename=path.name,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                        headers={'Cache-Control':'no-store'})
 
 
 class ApprovedReportResponse(StreamingResponse):
@@ -224,6 +223,9 @@ def evidence(tid:str,rid:int,request:Request,offset:int=Query(0,ge=0),limit:int=
         t=task_or_404(s,tid); r=s.get(Result,rid)
         if not r or r.task_id!=tid: raise HTTPException(404,'结果不属于该任务')
         if r.evidence.get('role')!='load': return {'items':[],'total':0,'references':r.evidence}
+        from app.services.load_store import page
+        shared = page(s,t,r,offset,limit)
+        if shared is not None: return shared
         query=select(Interval).where(Interval.task_id==tid,Interval.role=='load',Interval.settlement_day.startswith(t.month))
         if r.evidence.get('selection',{}).get('scope')!='all':query=query.where(Interval.code==r.code)
         return {'total':s.scalar(select(func.count()).select_from(query.subquery())), 'items':[dump(x) for x in s.scalars(query.order_by(Interval.row).offset(offset).limit(limit))]}

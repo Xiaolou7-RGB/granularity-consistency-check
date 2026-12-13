@@ -59,27 +59,10 @@ def approval_summary(session, task):
         states[approval] += amount
     pending, approved, rejected = (states[v] for v in ('待审批', '通过', '不通过'))
     required = pending + approved + rejected
-    issues = []
-    if task.phase != 'completed':
-        issues.append('任务尚未完成')
-    total = sum(machine.values())
-    coverage = task.coverage or {}
     subjects = session.scalar(select(func.count()).select_from(Subject).where(Subject.task_id == task.id))
     cell_keys = select(rows.sheet, rows.row, rows.column).distinct().subquery()
     cells = session.scalar(select(func.count()).select_from(cell_keys))
-    if not total or not subjects or any(coverage.get(key) != actual for key, actual in (
-            ('subcheck_count', total), ('subject_count', subjects), ('cell_count', cells))):
-        issues.append('校验覆盖统计缺失或与已保存结果不一致，请重新核验')
-    if coverage.get('schema')=='sheet1-v2':
-        from app.config import settings
-        if cells!=subjects*72:issues.append('新版72列目标格覆盖丢失')
-        if not (settings.data_dir/task.id/'rules.json').is_file():issues.append('规则版本快照缺失')
-    if machine['未执行']:
-        issues.append(f"仍有 {machine['未执行']} 项未执行，请完成核验")
-    if set(machine) - {'一致', '无需复算', '不适用', '未执行', *REVIEWABLE_STATUSES}:
-        issues.append('存在未知的机器核验结论')
-    if month_mismatch(session, task.id, task.month):
-        issues.append('报表月份与任务月份不一致，请按正确月份重新核验')
+    issues = integrity_issues(task,machine,subjects,cells,month_mismatch(session,task.id,task.month))
     if rejected:
         status = '审批不通过'
         message = f'有 {rejected} 项审批不通过、{pending} 项待审批，最终颗粒度表暂不可导出。请修改数据后重新核验。'
@@ -96,3 +79,25 @@ def approval_summary(session, task):
     return {'status': status, 'required': required, 'pending': pending, 'approved': approved,
             'rejected': rejected, 'can_export': not issues and not pending and not rejected,
             'message': message, 'integrity_issues': issues}
+
+
+def integrity_issues(task, machine, subjects, cells, wrong_month):
+    issues = []
+    if task.phase != 'completed':
+        issues.append('任务尚未完成')
+    total = sum(machine.values())
+    coverage = task.coverage or {}
+    if not total or not subjects or any(coverage.get(key) != actual for key, actual in (
+            ('subcheck_count', total), ('subject_count', subjects), ('cell_count', cells))):
+        issues.append('校验覆盖统计缺失或与已保存结果不一致，请重新核验')
+    if coverage.get('schema')=='sheet1-v2':
+        from app.config import settings
+        if cells!=subjects*72:issues.append('新版72列目标格覆盖丢失')
+        if not (settings.data_dir/task.id/'rules.json').is_file():issues.append('规则版本快照缺失')
+    if machine['未执行']:
+        issues.append(f"仍有 {machine['未执行']} 项未执行，请完成核验")
+    if set(machine) - {'一致', '无需复算', '不适用', '未执行', *REVIEWABLE_STATUSES}:
+        issues.append('存在未知的机器核验结论')
+    if wrong_month:
+        issues.append('报表月份与任务月份不一致，请按正确月份重新核验')
+    return issues

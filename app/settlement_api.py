@@ -22,13 +22,26 @@ def create(request: Request, month: str = Form(...), load: UploadFile = File(...
 @router.get('')
 def list_settlements(request: Request):
     with Session(request.app.state.engine) as session, session.begin():
-        return [service.status(session,s) for s in session.scalars(select(Settlement).order_by(Settlement.created_at.desc()).limit(50).with_for_update())]
+        return service.history(session)
 
 
 @router.get('/{sid}')
 def status(sid: str, request: Request):
     with Session(request.app.state.engine) as session, session.begin():
         return service.status(session, service.get(session,sid,True))
+
+
+@router.get('/{sid}/progress')
+def progress(sid: str, request: Request):
+    from sqlalchemy.orm import load_only
+    s = Settlement
+    with Session(request.app.state.engine) as session, session.begin():
+        item = session.scalar(select(s).where(s.id==sid).options(
+            load_only(s.id,s.phase,s.current_task_id,s.progress,s.error)).with_for_update())
+        if item is None: raise service.Conflict('流程任务不存在')
+        service.sync(session,item)
+        return dict(id=item.id,phase=item.phase,current_task_id=item.current_task_id,
+                    progress=item.progress,error=item.error)
 
 
 @router.post('/{sid}/generate', status_code=202)
@@ -38,9 +51,9 @@ def generate(sid: str, request: Request):
 
 
 @router.get('/{sid}/generated')
-def generated(sid: str, request: Request, search: str = '', subject_type: str = '', offset: int = Query(0,ge=0), limit: int = Query(10,ge=1,le=100)):
+def generated(sid: str, request: Request, search: str = '', subject_type: str = '', offset: int = Query(0,ge=0), limit: int = Query(10,ge=1,le=100), compact: bool = False):
     with Session(request.app.state.engine) as session:
-        return service.generated(session, service.get(session,sid), search,subject_type,offset,limit)
+        return service.generated(session, service.get(session,sid), search,subject_type,offset,limit,compact)
 
 
 @router.post('/{sid}/reports', status_code=202)
@@ -62,7 +75,7 @@ def checks(sid: str, view: str, request: Request, run: str | None = None, subjec
 @router.get('/{sid}/type-approvals')
 def approvals(sid: str, request: Request, run: str | None = None):
     with Session(request.app.state.engine) as session:
-        return service.approval_scope(session,service.get(session,sid),run)
+        return service.approval_cards(session,service.get(session,sid),run)
 
 
 class DecisionInput(BaseModel):
@@ -106,6 +119,6 @@ def export(sid: str, kind: str, request: Request, run: str | None = None):
         except ValueError as exc: raise service.Conflict(str(exc))
     from app.services.settlement_exports import export as build_export
     with Session(request.app.state.engine) as session:
-        try: path = build_export(session,service.get(session,sid),kind,run)
+        from app.services.downloads import download
+        try: return download(lambda output: build_export(session,service.get(session,sid),kind,run,output=output))
         except ValueError as exc: raise service.Conflict(str(exc))
-    return FileResponse(path,filename=path.name,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Cache-Control':'no-store'})

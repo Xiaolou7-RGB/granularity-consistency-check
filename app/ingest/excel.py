@@ -51,6 +51,13 @@ class Excel:
 
     def __enter__(self):
         self.zip = ZipFile(self.path)
+        try:
+            return self._open()
+        except BaseException:
+            self.zip.close()
+            raise
+
+    def _open(self):
         rels = {x.attrib['Id']: x.attrib['Target'] for x in ET.fromstring(self.zip.read('xl/_rels/workbook.xml.rels'))}
         workbook = ET.fromstring(self.zip.read('xl/workbook.xml'))
         self.epoch = date(1904, 1, 1) if workbook.find(tag('workbookPr')) is not None and workbook.find(tag('workbookPr')).get('date1904') in ('1', 'true') else date(1899, 12, 30)

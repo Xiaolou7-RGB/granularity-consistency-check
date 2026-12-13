@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 from pathlib import Path
+from weakref import WeakKeyDictionary
 from uuid import uuid4
 import getpass
 import json
@@ -14,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.ingest.excel import Excel, fingerprint
 from app.rules.catalog import load
-from app.services import jobs
+from app.services import jobs, read_cache
 from app.services.generation import generate
 from app.services.importer_v2 import import_task
 from app.services.result_status import display_status, verification_method
@@ -52,13 +53,15 @@ def create(engine, month, name, stream, conditions):
     if not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])', month): raise ValueError('月份格式为 YYYY-MM')
     options = jobs.validate_conditions(conditions, month)
     if not name.lower().endswith('.xlsx'): raise ValueError('仅支持 .xlsx 工作簿')
-    sid = str(uuid4()); directory = settings.data_dir / sid; directory.mkdir(parents=True)
-    path = directory / 'load.xlsx'
-    with path.open('wb') as output: shutil.copyfileobj(stream, output, 1024 * 1024)
-    with Excel(path) as wb:
-        if '汇总' not in wb.sheets: raise ValueError('负荷表缺少「汇总」页签')
-    catalog = {**load(), 'conditions': options}
-    (directory / 'rules.json').write_text(json.dumps(catalog, ensure_ascii=False), encoding='utf-8')
+    sid = str(uuid4())
+    with jobs.staging(sid) as directory:
+        path = directory / 'load.xlsx'
+        with path.open('wb') as output: shutil.copyfileobj(stream, output, 1024 * 1024)
+        with Excel(path) as wb:
+            if '汇总' not in wb.sheets: raise ValueError('负荷表缺少「汇总」页签')
+        catalog = {**load(), 'conditions': options}
+        (directory / 'rules.json').write_text(json.dumps(catalog, ensure_ascii=False), encoding='utf-8')
+    path = settings.data_dir / sid / 'load.xlsx'
     with Session(engine) as session, session.begin():
         session.add(Settlement(id=sid, month=month, load_name=Path(name).name, load_path=str(path.resolve()),
             load_sha256=fingerprint(path), catalog=catalog, implementation_version=jobs.implementation_version()))
@@ -74,7 +77,7 @@ def start_generation(engine, sid):
         if item.phase == 'generating': return
         if item.current_task_id: raise Conflict('已有核对轮次，不能覆盖生成快照')
         item.phase = 'generating'; item.error = None
-    jobs.pool.submit(run_generation, engine, sid)
+    jobs.submit(run_generation, engine, sid)
 
 
 def run_generation(engine, sid):
@@ -98,6 +101,7 @@ def run_generation(engine, sid):
             with Session(engine) as session, session.begin():
                 item = get(session, sid, True)
                 session.execute(insert(GeneratedSubject), [dict(settlement_id=sid, **row) for row in rows])
+                diag['generation_stats'] = generation_stats(((r['code'],r['subject_type'],r['cells']) for r in rows), diag)
                 item.diagnostics = diag; item.phase = 'generated'; item.progress = {'message': '生成完成'}
         except Exception as exc:
             with Session(engine) as session, session.begin():
@@ -116,17 +120,18 @@ def add_report(engine, sid, name, stream):
             raise Conflict('实现或规则版本已改变，请新建任务保留原生成快照')
         verify_snapshot(item.load_path, item.load_sha256)
         with Path(item.load_path).open('rb') as load_stream:
-            tid = jobs.create_task(engine, item.month, '', {'load': (item.load_name, load_stream), 'report': (name, stream)}, item.catalog['conditions'])
+            tid = jobs.create_task(engine, item.month, '', {'load': (item.load_name, load_stream), 'report': (name, stream)}, item.catalog['conditions'],
+                                   shared_path=item.load_path if settings.shared_load else None,session=session)
         number = len(session.scalars(select(SettlementRun).where(SettlementRun.settlement_id == sid)).all()) + 1
         session.add(SettlementRun(task_id=tid, settlement_id=sid, number=number))
         item.current_task_id = tid; item.phase = 'checking'; item.error = None
-    jobs.pool.submit(run_check, engine, sid, tid)
+    jobs.submit(run_check, engine, sid, tid)
     return tid
 
 
-def sync(session, item):
+def sync(session, item, task=None):
     if item.phase == 'checking' and item.current_task_id:
-        task = session.get(Task, item.current_task_id)
+        task = task or session.get(Task, item.current_task_id)
         item.progress = task.progress
         if task.phase == 'completed': item.phase = 'checked'; item.error = None
         elif task.phase in ('failed', 'interrupted'):
@@ -147,19 +152,56 @@ def recover(engine):
                 queued.append((item.id,item.current_task_id))
             if item.phase == 'generating' and session.scalar(text('SELECT IS_USED_LOCK(:key)'), {'key': 'generation:' + item.id}) is None:
                 item.phase = 'interrupted'; item.error = '服务退出时生成尚未完成，可从输入快照重试'
-    for sid,tid in queued: jobs.pool.submit(run_check,engine,sid,tid)
+    for sid,tid in queued: jobs.submit(run_check,engine,sid,tid)
 
 
 def status(session, item):
     sync(session, item)
     runs = session.scalars(select(SettlementRun).where(SettlementRun.settlement_id == item.id).order_by(SettlementRun.number)).all()
     approvals = session.scalars(select(TypeApproval).where(TypeApproval.task_id.in_([r.task_id for r in runs]))).all() if runs else []
+    price = session.scalar(select(GeneratedSubject.cells['M']['display_value'].as_string())
+                           .where(GeneratedSubject.settlement_id==item.id).order_by(GeneratedSubject.ordinal).limit(1))
+    return status_data(item,runs,approvals,price)
+
+
+def history(session):
+    from sqlalchemy import func
+    items = session.scalars(select(Settlement).order_by(Settlement.created_at.desc()).limit(50)).all()
+    ids = [item.id for item in items]
+    if not ids: return []
+    checking = [item.id for item in items if item.phase=='checking']
+    if checking:
+        active = session.scalars(select(Settlement).where(Settlement.id.in_(checking))
+                                 .execution_options(populate_existing=True).with_for_update()).all()
+        tasks = {t.id:t for t in session.scalars(select(Task).where(
+            Task.id.in_([item.current_task_id for item in active])).with_for_update())}
+        for item in active:
+            if item.current_task_id in tasks:
+                sync(session,item,tasks[item.current_task_id])
+    by_sid = defaultdict(list)
+    decisions = defaultdict(list)
+    owners = {}
+    for run in session.scalars(select(SettlementRun).where(SettlementRun.settlement_id.in_(ids))
+                               .order_by(SettlementRun.number)):
+        owners[run.task_id] = run.settlement_id
+        by_sid[run.settlement_id].append(run)
+    if owners:
+        for decision in session.scalars(select(TypeApproval).where(TypeApproval.task_id.in_(owners.keys()))):
+            decisions[owners[decision.task_id]].append(decision)
+    g = GeneratedSubject
+    first = select(g.settlement_id,func.min(g.ordinal).label('n')).where(
+        g.settlement_id.in_(ids)).group_by(g.settlement_id).subquery()
+    prices = dict(session.execute(select(g.settlement_id,g.cells['M']['display_value'].as_string())
+                   .join(first,(first.c.settlement_id==g.settlement_id)&(first.c.n==g.ordinal))).all())
+    return [status_data(item,by_sid[item.id],decisions[item.id],prices.get(item.id)) for item in items]
+
+
+def status_data(item,runs,approvals,price):
     phase = item.phase
-    generated_row = session.scalar(select(GeneratedSubject).where(GeneratedSubject.settlement_id == item.id).order_by(GeneratedSubject.ordinal).limit(1))
     step = 5 if phase in ('approved','rejected') else 3 if item.current_task_id else 2 if phase == 'generated' else 1
     return dict(id=item.id, month=item.month, phase=phase, step=step, error=item.error, progress=item.progress,
                 current_task_id=item.current_task_id, load_name=item.load_name, conditions=item.catalog['conditions'],
-                spot_reference_price=generated_row.cells['M']['display_value'] if generated_row else None,
+                spot_reference_price=price,
                 rule_version=item.catalog['version'], implementation_version=item.implementation_version,
                 created_at=item.created_at, runs=[dict(task_id=r.task_id, number=r.number, created_at=r.created_at) for r in runs],
                 approvals=[approval_data(a) for a in approvals])
@@ -170,25 +212,75 @@ def approval_data(a):
                 scope=a.scope, operator=a.operator, created_at=a.created_at)
 
 
-def generated(session, item, search='', subject_type='', offset=0, limit=10):
-    rows = session.scalars(select(GeneratedSubject).where(GeneratedSubject.settlement_id == item.id).order_by(GeneratedSubject.ordinal)).all()
-    if not rows: raise Conflict('生成结果尚未完成')
-    available = sum(c['value_text'] is not None for r in rows for c in r.cells.values())
-    anomalous = sum(any(c['availability'] == 'source_error' for c in r.cells.values()) or bool(item.diagnostics['load']['quality_failures'].get(r.code)) or r.subject_type not in TYPES for r in rows)
-    selected = [r for r in rows if (not search or search in r.code or search in r.name) and (not subject_type or subject_type == r.subject_type)]
-    return dict(columns=item.catalog['rules'], stats=dict(subjects=len(rows), fields=72, available=available,
-                unavailable=len(rows)*72-available, anomalous_subjects=anomalous), total=len(selected),
-                spot_reference_price=next((r.cells['M']['value_text'] for r in rows if r.cells['M']['value_text'] is not None), None),
-                items=[dict(code=r.code, name=r.name, subject_type=r.subject_type, ordinal=r.ordinal, cells=r.cells) for r in selected[offset:offset+limit]])
+def generation_stats(rows, diag):
+    available = anomalous = count = 0
+    price = None
+    for code, kind, cells in rows:
+        count += 1
+        available += sum(c['value_text'] is not None for c in cells.values())
+        anomalous += (any(c['availability'] == 'source_error' for c in cells.values())
+                      or bool(diag['load']['quality_failures'].get(code)) or kind not in TYPES)
+        if price is None:
+            price = cells['M']['value_text']
+    return dict(stats=dict(subjects=count, fields=72, available=available, unavailable=count*72-available,
+                           anomalous_subjects=anomalous), spot_reference_price=price)
 
 
-def checked(session, item, run=None, *, result_columns=None):
+def generated(session, item, search='', subject_type='', offset=0, limit=10, compact=False):
+    from sqlalchemy import func
+    row = GeneratedSubject
+    scope = row.settlement_id == item.id
+    summary = item.diagnostics.get('generation_stats')
+    if summary is None:
+        # Pre-upgrade flows have no stored counters. Read their immutable rows once.
+        cache = legacy_stats.setdefault(session.get_bind(), {})
+        if item.id not in cache:
+            rows = session.execute(select(row.code,row.subject_type,row.cells).where(scope)
+                                   .order_by(row.ordinal).execution_options(yield_per=16))
+            summary = generation_stats(rows, item.diagnostics)
+            if not summary['stats']['subjects']: raise Conflict('生成结果尚未完成')
+            if len(cache) >= 128: cache.pop(next(iter(cache)))
+            cache[item.id] = summary
+        summary = cache[item.id]
+    filters = [scope]
+    if search:
+        filters.append((func.locate(search,row.code.collate('utf8mb4_bin')) > 0) |
+                       (func.locate(search,row.name.collate('utf8mb4_bin')) > 0))
+    if subject_type:
+        filters.append(row.subject_type.collate('utf8mb4_0900_bin') == subject_type)
+    total = (session.scalar(select(func.count()).select_from(row).where(*filters))
+             if len(filters)>1 else summary['stats']['subjects'])
+    rows = session.scalars(select(row).where(*filters).order_by(row.ordinal,row.id).offset(offset).limit(limit))
+    columns = item.catalog['rules']
+    def project(cell):
+        return {k:cell[k] for k in ('display_value','value_text')}
+    if compact:
+        columns = [{k:r[k] for k in ('column','name','unit')} for r in columns]
+    return dict(columns=columns, **summary, total=total,
+                items=[dict(code=r.code,name=r.name,subject_type=r.subject_type,ordinal=r.ordinal,
+                            cells={k:project(c) for k,c in r.cells.items()} if compact else r.cells) for r in rows])
+
+
+legacy_stats = WeakKeyDictionary()
+
+
+def checked(session, item, run=None, *, result_columns=None, light=False, header_only=False):
     tid = run or item.current_task_id
     relation = session.get(SettlementRun, tid) if tid else None
     if not relation or relation.settlement_id != item.id: raise Conflict('核对轮次不属于当前流程')
     task = session.get(Task, tid)
     if task.phase != 'completed': raise Conflict('本轮核对尚未完整完成')
     if not run and item.phase in ('checking','failed','interrupted'): raise Conflict('当前轮次尚未成功，请重新上传报表')
+    if header_only:
+        return task, relation
+    if light:
+        from types import SimpleNamespace
+        meta = select(Subject.row,Subject.sheet,Subject.code,Subject.name,Subject.cells['D']).where(Subject.task_id == tid)
+        subjects = [SimpleNamespace(row=n,sheet=sh,code=c,name=name,cells={'D':kind or {}})
+                    for n,sh,c,name,kind in session.execute(meta.order_by(Subject.row))]
+        results = session.execute(select(Result.id,Result.row,Result.column,Result.status)
+                                  .where(Result.task_id == tid)).all()
+        return task, relation, subjects, results
     subjects = session.scalars(select(Subject).where(Subject.task_id == tid).order_by(Subject.row)).all()
     query = select(Result).where(Result.task_id == tid)
     if result_columns is not None: query = query.where(Result.column.in_(result_columns))
@@ -291,10 +383,35 @@ def field_match(rule, query):
     return text in str(rule.get('name', '')).lower() or text == str(rule.get('column', '')).lower() or text == str(rule.get('ordinal', ''))
 
 
+def source_list(session,task):
+    return [dict(role=f.role,name=f.name,sha256=f.sha256)
+            for f in session.scalars(select(SourceFile).where(SourceFile.task_id==task.id))]
+
+
+def subject_sets(session,item,task):
+    report = set(session.scalars(select(Subject.code).where(Subject.task_id==task.id)))
+    generated = set(session.scalars(select(GeneratedSubject.code).where(GeneratedSubject.settlement_id==item.id)))
+    return dict(report_only=sorted(report-generated),load_only=sorted(generated-report))
+
+
 def views(session, item, run=None, subject_type='', search='', differences_only=False, field_search='',
           *, view=None, offset=0, limit=10, column='', compact=False):
+    cache_key = None
+    if view in ('totals','fields') and not search and not differences_only and not field_search and not column:
+        task, relation = checked(session,item,run,header_only=True)
+        directory = settings.data_dir / task.id
+        rules = (directory/'rules.json').read_bytes()
+        diag = directory/'diagnostics.json'
+        cache_key = (session.get_bind(), item.id, task.id, task.month, relation.number, view, subject_type,
+                     sha256(rules).digest(), sha256(diag.read_bytes()).digest() if diag.exists() else None,
+                     read_cache.signature(session,task.id,TOTAL_COLUMNS if view=='totals' else None))
+        saved = read_cache.lookup(cache_key)
+        if saved is not None:
+            saved['files'] = source_list(session,task)
+            saved['subject_sets'] = subject_sets(session,item,task)
+            return saved
     task, relation, subjects, results = checked(session, item, run,
-        result_columns=TOTAL_COLUMNS if view == 'totals' and not differences_only else None)
+        light=view=='subjects', result_columns=TOTAL_COLUMNS if view == 'totals' and not differences_only else None)
     if subject_type: subjects = [s for s in subjects if s.cells.get('D', {}).get('value') == subject_type]
     if search: subjects = [s for s in subjects if search in s.code or search in s.name]
     by_row = defaultdict(list)
@@ -343,27 +460,54 @@ def views(session, item, run=None, subject_type='', search='', differences_only=
                 rows = [(s, records) for s, records in rows if any(display_status(r.status) != '一致' for r in records)]
         else: fields = [f for f in fields if f['column'] == column]
     total = len(rows)
-    if view == 'subjects': rows = rows[offset:offset+limit]
+    if view == 'subjects':
+        rows = rows[offset:offset+limit]
+        page = defaultdict(list)
+        if rows:
+            query = select(Result).where(Result.task_id==task.id, Result.row.in_([s.row for s,_ in rows]))
+            if field_search: query = query.where(Result.column.in_(visible))
+            if column: query = query.where(Result.column==column)
+            for r in session.scalars(query.order_by(Result.row,Result.rule_id,Result.check_type)):
+                if (not column or r.column==column) and (not field_search or r.column in visible):
+                    page[r.row].append(r)
+        rows = [(s,page[s.row]) for s,_ in rows]
     elif view is not None: rows = []
-    report_codes = set(session.scalars(select(Subject.code).where(Subject.task_id == task.id)))
     diag_file = settings.data_dir / task.id / 'diagnostics.json'
     diag = json.loads(diag_file.read_text(encoding='utf-8')) if diag_file.exists() else {}
     # Original load scope remains in the immutable generation, never inferred from report names.
-    load_codes = set(session.scalars(select(GeneratedSubject.code).where(GeneratedSubject.settlement_id == item.id)))
     data = dict(task_id=task.id, run=relation.number, month=task.month, field_total=field_total,
         scope=dict(subject_type=subject_type or '全部类型', search=search, field_search=field_search, differences_only=differences_only, subjects=len(subjects)),
-        files=[dict(role=f.role, name=f.name, sha256=f.sha256) for f in session.scalars(select(SourceFile).where(SourceFile.task_id == task.id))],
+        files=source_list(session,task),
         totals=[f for f in fields if f['column'] in TOTAL_COLUMNS], fields=fields,
         subjects=[dict(code=s.code, name=s.name, row=s.row, sheet=s.sheet, subject_type=s.cells.get('D',{}).get('value'),
             consistent=counts[s.row]['一致'], inconsistent=counts[s.row]['不一致'],
             results=[result_data(r, compact=compact) for r in records]) for s, records in rows],
-        subject_sets=dict(report_only=sorted(report_codes-load_codes), load_only=sorted(load_codes-report_codes)),
+        subject_sets=subject_sets(session,item,task),
         duplicate_codes=diag.get('report',{}).get('duplicate_codes', {}))
     if view is not None:
         records = data.pop(view)
         for name in ('totals', 'fields', 'subjects'): data.pop(name, None)
         data.update(total=total if view == 'subjects' else len(records), items=records)
         if view == 'subjects': data['columns'] = fields
+    if cache_key is not None: read_cache.remember(cache_key,data)
+    return data
+
+
+def approval_cards(session,item,run=None):
+    # Only GET may reuse a presentation. Preview, commit and original download
+    # always enter approval_scope and regenerate the authoritative fingerprint.
+    task, relation = checked(session,item,run,header_only=True)
+    files = source_list(session,task)
+    key = (session.get_bind(),'cards',item.id,task.id,relation.number,task.month,task.rule_version,
+           task.implementation_version,digest(task.coverage),digest(item.catalog),digest(files),
+           fingerprint(settings.data_dir/task.id/'rules.json'),read_cache.signature(session,task.id))
+    data = read_cache.lookup(key)
+    if data is None:
+        data = approval_scope(session,item,run)
+        read_cache.remember(key,{**data,'approval':None})
+    else:
+        saved = session.get(TypeApproval,task.id)
+        data['approval'] = approval_data(saved) if saved else None
     return data
 
 
@@ -387,8 +531,11 @@ def approval_scope(session, item, run=None):
             inconsistent_cells=len({(r.row,r.column) for r in records if display_status(r.status) != '一致'}),
             unavailable=sum(bool(r.evidence.get('comparison_unavailable')) for r in records),
             totals=[aggregate(rules[c], [r for r in records if r.column == c], len(members)) for c in ('BO','G')]))
-    from app.services.approvals import approval_summary
-    issues += approval_summary(session, task)['integrity_issues']
+    from app.services.approvals import integrity_issues
+    from app.ingest.probe import read_report_month
+    months = {read_report_month(s.cells['F'].get('value')) for s in subjects if s.cells.get('F')} - {None}
+    issues += integrity_issues(task,Counter(r.status for r in results),len(subjects),
+                              len({(r.sheet,r.row,r.column) for r in results}),bool(months and months != {task.month}))
     files = session.scalars(select(SourceFile).where(SourceFile.task_id == task.id).order_by(SourceFile.role)).all()
     facts = dict(task=task.id, rule=task.rule_version, implementation=task.implementation_version,
         files=[(f.role,f.name,f.sha256) for f in files],

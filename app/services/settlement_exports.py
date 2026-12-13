@@ -21,7 +21,7 @@ def sheet(wb, name, headers, rows):
     return ws
 
 
-def export(session, item, kind, run=None):
+def export(session, item, kind, run=None, *, output=None):
     wb = Workbook(); wb.remove(wb.active)
     month = item.month
     if kind == 'generated':
@@ -54,7 +54,7 @@ def export(session, item, kind, run=None):
               [[month,data['run'],data['task_id'],'全任务','、'.join(data['subject_sets']['report_only']),'、'.join(data['subject_sets']['load_only'])]])
         label = f"核对报告_第{data['run']}轮"
     elif kind == 'approvals':
-        task, relation, _, _ = service.checked(session, item, run)
+        task, relation = service.checked(session, item, run, header_only=True)
         a = session.get(TypeApproval, task.id)
         if not a: raise service.Conflict('本轮尚未保存审批记录')
         from datetime import timedelta
@@ -62,6 +62,6 @@ def export(session, item, kind, run=None):
               ([month,relation.number,c['subject_type'],a.decisions[c['subject_type']],c['subjects'],c['results'],a.operator,str(a.created_at+timedelta(hours=8)),a.request_id,a.snapshot] for c in a.scope['cards'] if c['subjects']))
         label = f'审批记录_第{relation.number}轮'
     else: raise ValueError('未知的导出类型')
-    path = settings.data_dir / item.id / f'{label}_{month}_{uuid4().hex[:8]}.xlsx'
+    path = (output or settings.data_dir / item.id) / f'{label}_{month}_{uuid4().hex[:8]}.xlsx'
     wb.save(path); wb.close()
     return path

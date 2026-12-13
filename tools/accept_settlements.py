@@ -45,9 +45,9 @@ def normalized(result):
 
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--reference-dir',type=Path);args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--reference-dir',type=Path);parser.add_argument('--output-dir',type=Path,default=Path('.artifacts/five-step-acceptance'));args=parser.parse_args()
     assert settings.test_database_url and make_url(settings.test_database_url).database!=make_url(settings.database_url).database
-    settings.data_dir=Path('.artifacts/five-step-acceptance').resolve();settings.data_dir.mkdir(parents=True,exist_ok=True)
+    settings.data_dir=args.output_dir.resolve();settings.data_dir.mkdir(parents=True,exist_ok=True)
     conf=Config('alembic.ini');conf.attributes['database_url']=settings.test_database_url;command.upgrade(conf,'head')
     engine=engine_for(settings.test_database_url);jobs.pool=Immediate()
     root=Path('..');load_path=root/'负荷侧基础数据导出2026-10-01_2026-10-31.xlsx';report_path=root/'10月最小颗粒度报表（日清电量调整后）.xlsx'
@@ -71,7 +71,11 @@ def main():
         item=service.get(session,sid);assert item.phase=='generated',item.error
         gen=service.generated(session,item,limit=100)
         assert len(gen['columns'])==72 and gen['stats']['subjects']>0
-        for row in gen['items']:
+        all_rows = list(gen['items'])
+        for offset in range(100,gen['total'],100):
+            all_rows.extend(service.generated(session,item,offset=offset,limit=100)['items'])
+        assert len(all_rows)==gen['total']==len({r['ordinal'] for r in all_rows})
+        for row in all_rows:
             for c in ('G','H','I','J','K','L','P','AI','BO','BP','BQ','BR'):
                 assert row['cells'][c]['value_text'] is None,(row['code'],c)
     print('load-only completed; real two-file checking',flush=True)

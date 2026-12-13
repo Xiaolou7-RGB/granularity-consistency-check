@@ -183,9 +183,11 @@ def test_zero_anomalies_still_require_type_decision_and_stale_snapshot_is_atomic
         assert futures[0].result()==futures[1].result()
     assert client.get(prefix).json()['phase']=='approved'
     # Actual source mutations after approval block both download entry points.
-    (tmp/tid/'load.xlsx').write_bytes(b'changed snapshot')
+    with Session(engine) as session:
+        original=Path(session.scalar(select(SourceFile.path).where(SourceFile.task_id==tid,SourceFile.role=='load')))
+    original.write_bytes(b'changed snapshot')
     assert client.get(prefix+'/exports/approved-original').status_code==409
-    (tmp/tid/'load.xlsx').unlink()
+    original.unlink()
     assert client.get(prefix+'/exports/approved-original').status_code==409
 
 

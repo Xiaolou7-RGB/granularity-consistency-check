@@ -20,3 +20,7 @@ __pycache__/
 /.dcol.txt
 /.hdr.txt
 
+# internal implementation specs/reports containing local evidence paths & identifiers
+/优化7.md
+/优化7实施报告.md
+
