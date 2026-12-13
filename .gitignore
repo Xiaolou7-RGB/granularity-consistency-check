@@ -23,4 +23,5 @@ __pycache__/
 # internal implementation specs/reports containing local evidence paths & identifiers
 /优化7.md
 /优化7实施报告.md
+/改动.md
 
