@@ -59,4 +59,5 @@ def legacy(request:Request):
 
 def render_page(request, name):
     versions={p.name:sha256(p.read_bytes()).hexdigest()[:12] for p in STATIC_DIR.iterdir() if p.suffix in ('.css','.js')}
-    return templates.TemplateResponse(request=request,name=name,context={'asset_versions':versions,'rule_file':RULE_DOWNLOAD.name,'rule_sheet':RULE_DOWNLOAD_SHEET},headers={'Cache-Control':'no-cache'})
+    rule_version = sha256(RULE_DOWNLOAD.read_bytes()).hexdigest()[:16]
+    return templates.TemplateResponse(request=request,name=name,context={'asset_versions':versions,'rule_file':RULE_DOWNLOAD.name,'rule_sheet':RULE_DOWNLOAD_SHEET,'rule_download_version':rule_version},headers={'Cache-Control':'no-cache'})

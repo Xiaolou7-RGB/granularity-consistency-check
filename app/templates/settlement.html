@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>负荷侧智能结算</title>
   <link rel="stylesheet" href="/static/settlements.css?v={{ asset_versions['settlements.css'] }}">
+  <script defer src="/static/field-sources.js?v={{ asset_versions['field-sources.js'] }}"></script>
   <script defer src="/static/settlements.js?v={{ asset_versions['settlements.js'] }}"></script>
 </head>
 <body>
@@ -61,14 +62,14 @@
           <p class="price-note">参考价随任务保存。现货参考价在生成后展示，无需手动填写。</p>
         </aside>
       </div>
-      <div class="footer"><a class="subtle-link" href="/api/rules/download">查看计算规则 ↗</a><button class="primary arrow-button" id="generate" aria-label="生成报表">生成报表</button></div>
+      <div class="footer"><a class="subtle-link" href="/api/rules/download?v={{ rule_download_version }}">查看计算规则 ↗</a><button class="primary arrow-button" id="generate" aria-label="生成报表">生成报表</button></div>
     </form>
   </section>
 
   <section id="stage2" class="panel" hidden>
     <div class="heading"><div><span class="eyebrow">第 2 步</span><h2>最小颗粒度结算报表</h2><p>当前为单负荷生成结果，缺少报表来源的字段暂留空。</p></div><span class="tag">单负荷生成</span></div>
     <div id="generatedStats" class="stats"></div>
-    <div class="toolbar"><div class="filter-group"><input id="generatedSearch" type="search" placeholder="搜索主体名称或编码" aria-label="搜索生成主体"><select id="generatedType" aria-label="生成主体类型"><option value="">全部类型</option><option>批发用户</option><option>售电公司</option><option>未分类</option></select></div><span id="generatedScope" class="scope-caption"></span></div>
+    <div class="toolbar"><div class="filter-group"><input id="generatedSearch" type="search" placeholder="搜索主体名称或编码" aria-label="搜索生成主体"><select id="generatedType" aria-label="生成主体类型"><option value="">全部类型</option><option>批发用户</option><option>售电公司</option></select></div><span id="generatedScope" class="scope-caption"></span></div>
     <div id="generatedGrid" class="wide-grid" tabindex="0" role="region" aria-label="72列单负荷生成报表"></div><div id="generatedPager" class="pager"></div>
     <div class="footer"><button data-go="1">返回准备数据</button><div><a id="generatedExport" class="button" download>导出生成报表</a><button class="primary arrow-button" data-go="3" aria-label="下一步：核对">下一步：核对</button></div></div>
   </section>
@@ -103,7 +104,7 @@
   <section id="stage4" class="panel" hidden>
     <div class="heading"><div><span class="eyebrow">第 4 步</span><h2>分类审批</h2><p id="approvalMeta"></p></div><span class="tag">每类一个整体决定</span></div>
     <div id="approvalIssues" class="error" hidden></div><div id="approvalCards" class="approval-cards"></div>
-    <p class="approval-note">通过即认可上传报表值，原机器结论及计算依据仍可查看。</p>
+    <p class="approval-note">审批通过即认可该类主体的最小颗粒度报表原值。导出的核对报告中，该类主体的核验结论均为“一致”。</p>
     <div class="footer"><button data-go="3">返回核对</button><button class="primary" id="submitApproval">提交审批</button></div>
   </section>
   <section id="stage5" class="panel completion" hidden>

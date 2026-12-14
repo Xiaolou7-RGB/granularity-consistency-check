@@ -5,9 +5,9 @@ from app.main import app
 import app.main as main
 
 
-@pytest.mark.parametrize('path,changed,unchanged', [('/legacy','app.js','approvals.js'),('/','settlements.js','settlements.css')])
+@pytest.mark.parametrize('path,changed,unchanged', [('/legacy','app.js','approvals.js'),('/','settlements.js','settlements.css'),('/','field-sources.js','settlements.js')])
 def test_home_changes_asset_urls_when_content_changes(tmp_path,monkeypatch,path,changed,unchanged):
-    for name in ('workbench.css','app.js','approvals.js','settlements.css','settlements.js'):
+    for name in ('workbench.css','app.js','approvals.js','settlements.css','settlements.js','field-sources.js'):
         (tmp_path/name).write_text('original',encoding='utf-8')
     monkeypatch.setattr(main,'STATIC_DIR',tmp_path)
     client=TestClient(app)

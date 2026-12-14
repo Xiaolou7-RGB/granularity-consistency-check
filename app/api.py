@@ -18,13 +18,14 @@ router=APIRouter(prefix='/api')
 
 # The workbook offered for download is the v2 development spec, which is also the
 # authority for the calculation now applied at runtime.
-RULE_DOWNLOAD = Path(__file__).with_name('rules') / '颗粒度表计算规则_开发说明书_v2.xlsx'
-RULE_DOWNLOAD_SHEET = '3_字段计算规格'
+RULE_DOWNLOAD = Path(__file__).with_name('rules') / '最小颗粒度报表计算规则说明表.xlsx'
+RULE_DOWNLOAD_SHEET = '字段计算规则'
 
 @router.get('/rules/download')
 def download_rules():
     path = RULE_DOWNLOAD
-    return FileResponse(path, filename=path.name, media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    return FileResponse(path, filename=path.name, headers={'Cache-Control': 'no-store'},
+                        media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
 
 @router.get('/tasks/{tid}/overview')

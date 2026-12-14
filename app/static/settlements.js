@@ -7,7 +7,7 @@ let fieldTaskId='';
 let fieldLimits={};
 const checkRequests=new Map();
 let fieldLimitsRequest=null, checkSearchTimer=null;
-const pageSize=10;
+let generatedSize=10, checkSize=10;
 const phaseNames={load_uploaded:'负荷已上传',generating:'正在生成报表',generated:'生成完成',checking:'正在完整核对',checked:'核对完成',approved:'审批完成',rejected:'审批完成，存在不通过',failed:'计算失败',interrupted:'计算中断'};
 const time = value => value ? new Date(value + (/[zZ]|[+-]\d\d:\d\d$/.test(value)?'':'Z')).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})+' 北京时间' : '';
 async function api(path,options){const response=await fetch('/api'+path,options);const data=await response.json().catch(()=>({}));if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:'请求失败（'+response.status+'）');return data;}
@@ -68,7 +68,6 @@ function scheduleCheckSearch(){
 function error(e){if(e.name==='AbortError')return;$('error').hidden=false;$('error').textContent=e.message;}
 function bind(id,handler,event='click'){$(id).addEventListener(event,e=>Promise.resolve(handler(e)).catch(error));}
 function button(text,handler){const b=el('button',text);b.type='button';b.addEventListener('click',()=>Promise.resolve(handler()).catch(error));return b;}
-function link(text,kind,targetRun=''){const a=el('a',text,'button');a.href='/api/settlements/'+settlement.id+'/exports/'+kind+(targetRun?'?run='+encodeURIComponent(targetRun):'');a.download='';return a;}
 function value(v){return v==null?'—':String(v);}
 // Only move the decimal point and group strings; never convert an amount to a JS number.
 function totalNumber(raw, unit='', signed=false) {
@@ -140,10 +139,22 @@ const fieldFilters=[
   ['not_checked','含未核验',r=>r.guidance.counts.unverified>0],
   ['unavailable','无法比较',r=>r.guidance.counts.unavailable>0]
 ];
+function sourceDetails(field,data) {
+  const guide=typeof fieldSourceGuide==='function' && fieldSourceGuide(field,data,settlement?.conditions);
+  if(!guide)return textPart('取数来源',field.guidance.source);
+  const details=el('details',null,'field-sources');
+  const panel=el('div',null,'source-panel');
+  const rows=el('dl');
+  for(const {label,text} of guide.sections)rows.append(el('dt',label),el('dd',text));
+  panel.append(rows);
+  if(guide.scope.length)panel.append(el('p',guide.scope.join('\n'),'source-scope'));
+  details.append(el('summary','取数来源'),panel);
+  return details;
+}
 function fieldCalculationDetails(r,data) {
   const g=r.guidance;
   const parts=[el('p',g.method+' · '+r.unit),el('p',g.description),
-    textPart('本轮实际计算公式',g.formula),textPart('取数来源',g.source),
+    textPart('本轮实际计算公式',g.formula),sourceDetails(r,data),
     el('p','合理差异上限：'+(fieldLimits[r.column]?.limit||'未配置')),el('p','实际核对规则：'+g.comparison),el('p','边界与空值：'+g.boundary),
     el('p','本轮涉及 '+r.subjects+' 户；一致 '+r.consistent+' 项，不一致 '+r.inconsistent+' 项。'),
     el('p','其中无法比较 '+g.counts.unavailable+' 项、原表空白未核验 '+g.counts.blank+' 项、按约定未核验 '+g.counts.not_checked+' 项。')];
@@ -272,7 +283,61 @@ function subjectsTable(data,fields) {
 function showDetail(title,parts){$('detailTitle').textContent=title;$('detailBody').replaceChildren(...parts);$('detail').showModal();}
 function textPart(title,text){const d=el('details');d.append(el('summary',title),el('pre',text));return d;}
 function table(headers,rows,className=''){const t=el('table',null,className),head=el('thead'),tr=el('tr');headers.forEach(h=>{const th=el('th');typeof h==='string'?th.textContent=h:th.append(h);tr.append(th);});head.append(tr);const body=el('tbody');for(const row of rows){const tr=el('tr');row.forEach(content=>{const td=el('td');content instanceof Node?td.append(content):td.textContent=value(content);tr.append(td);});body.append(tr);}t.append(head,body);return t;}
-function pager(id,page,total,change,unit='项'){const max=Math.max(1,Math.ceil(total/pageSize));$(id).replaceChildren(el('span',`共 ${total} ${unit} · 第 ${page+1} / ${max} 页`));const prev=button('上一页',()=>change(page-1)),next=button('下一页',()=>change(page+1));prev.disabled=page===0;next.disabled=page+1>=max;$(id).append(prev,next);}
+// One-based page numbers for display. Keep both ends in reach even on long lists.
+function pageNumbers(current,last) {
+  if(last<=7) return Array.from({length:last},(_,i)=>i+1);
+  if(current<=4) return [1,2,3,4,5,null,last];
+  if(current>=last-3) return [1,null,last-4,last-3,last-2,last-1,last];
+  return [1,null,current-1,current,current+1,null,last];
+}
+function pager(id,page,size,total,change,unit='项') {
+  const root=$(id), current=page+1, last=Math.max(1,Math.ceil(total/size));
+  const summary=el('span',total?`共 ${total} ${unit} · 第 ${current} / ${last} 页`:`共 0 ${unit}`);
+  summary.setAttribute('role','status');
+  const sizes=el('select');
+  sizes.setAttribute('aria-label','每页条数');
+  for(const n of [10,20,50,100]) sizes.add(new Option(n+' 条/页',n,false,n===size));
+  sizes.addEventListener('change',()=>{
+    const nextSize=Number(sizes.value);
+    // Keep the first record of the previous page on the new page.
+    change(Math.floor(page*size/nextSize),nextSize).catch(error);
+  });
+  const info=el('div',null,'pager-info');
+  info.append(summary,sizes);
+  const focused=root.contains(document.activeElement);
+  root.replaceChildren(info);
+  if(last>1) {
+    const nav=el('nav',null,'pager-pages');
+    nav.setAttribute('aria-label',id==='generatedPager'?'生成报表分页':'逐主体分页');
+    const go=n=>n===current?undefined:change(n-1,size);
+    const prev=button('上一页',()=>go(current-1)), next=button('下一页',()=>go(current+1));
+    prev.disabled=current===1;
+    next.disabled=current===last;
+    nav.append(prev);
+    for(const n of pageNumbers(current,last)) {
+      if(n===null) {
+        nav.append(el('span','…','pager-gap'));
+        continue;
+      }
+      const item=button(n,()=>go(n));
+      item.className=n===1||n===last?'pager-number pager-edge':'pager-number';
+      item.setAttribute('aria-label','第 '+n+' 页');
+      if(n===current) item.setAttribute('aria-current','page');
+      nav.append(item);
+    }
+    nav.append(next);
+    const jump=el('form',null,'pager-jump'), input=el('input'), submit=el('button','跳转');
+    Object.assign(input,{type:'number',inputMode:'numeric',min:1,max:last,step:1,required:true});
+    input.setAttribute('aria-label','目标页码，1 至 '+last);
+    jump.append('前往',input,'页',submit);
+    jump.addEventListener('submit',e=>{
+      e.preventDefault();
+      Promise.resolve(go(input.valueAsNumber)).catch(error);
+    });
+    root.append(nav,jump);
+  }
+  if(focused) (root.querySelector('[aria-current]')||sizes).focus({preventScroll:true});
+}
 function base(){return '/settlements/'+settlement.id;}
 async function history(){const data=await api('/settlements');$('history').replaceChildren(new Option('新建结算任务',''),...data.map(s=>new Option(s.month+' · '+time(s.created_at)+' · '+phaseNames[s.phase],s.id)));$('history').value=settlement?.id||'';}
 function reset(){stopPolling();clearCheckCache();++serial;settlement=null;run='';column='';pendingSubmit=null;approval=null;sessionStorage.removeItem('settlementId');$('prepare').reset();$('month').disabled=false;$('prepare').querySelectorAll('input,button').forEach(n=>n.disabled=false);$('progress').hidden=true;$('retry').hidden=true;$('error').hidden=true;$('history').value='';$('spot').textContent='待生成';$('taskMenu').open=false;fileState();location.hash='';showStep(1);}
@@ -313,7 +378,7 @@ function poll(){
     if(!signal.aborted)poll();
   },1400);
 }
-async function renderGenerated(){const request=++serial;const params=new URLSearchParams({search:$('generatedSearch').value,subject_type:$('generatedType').value,offset:generatedPage*pageSize,limit:pageSize,compact:true});clearTimeout(generatedTimer);
+async function renderGenerated(){const request=++serial;const params=new URLSearchParams({search:$('generatedSearch').value,subject_type:$('generatedType').value,offset:generatedPage*generatedSize,limit:generatedSize,compact:true});clearTimeout(generatedTimer);
 let data;
 try{data=await generatedData(base()+'/generated?'+params);}
 catch(e){if(e.name==='AbortError'||request!==serial||step!==2)return;throw e;}
@@ -326,7 +391,13 @@ if(request!==serial||step!==2)return;$('generatedStats').replaceChildren(...[['�
   const full=await generatedData(base()+'/generated?'+detailParams);
   if(step!==2||request!==serial||token!==detailToken||$('detail').open)return;
   const c=full.items[0].cells[r.column];
-  showDetail(r.column+' · '+r.name,[el('p',s.name+' · '+s.code),el('p','生成值：'+c.display_value+(c.unit?' '+c.unit:'')),el('p',c.reason||'根据本次负荷快照及任务参数生成'),el('p','缺少输入：'+(c.dependencies.join('、')||'无')),textPart('来源位置与证据',JSON.stringify(c.evidence,null,2)),textPart('计算公式',c.formula),el('p','规则版本：'+c.rule_version)]);});b.className='cell'+(cell.value_text==null?' missing':'');return b;}));const grid=table(headers,rows,'generated-table');for(const tr of grid.querySelectorAll('tr')){tr.children[1].classList.add('fixed-code');tr.children[2].classList.add('fixed-name');}$('generatedGrid').replaceChildren(grid);pager('generatedPager',generatedPage,data.total,p=>{generatedPage=p;return renderGenerated();});}
+  showDetail(r.column+' · '+r.name,[el('p',s.name+' · '+s.code),el('p','生成值：'+c.display_value+(c.unit?' '+c.unit:'')),el('p',c.reason||'根据本次负荷快照及任务参数生成'),el('p','缺少输入：'+(c.dependencies.join('、')||'无')),textPart('来源位置与证据',JSON.stringify(c.evidence,null,2)),textPart('计算公式',c.formula),el('p','规则版本：'+c.rule_version)]);});b.className='cell'+(cell.value_text==null?' missing':'');return b;}));const grid=table(headers,rows,'generated-table');for(const tr of grid.querySelectorAll('tr')){tr.children[1].classList.add('fixed-code');tr.children[2].classList.add('fixed-name');}
+  $('generatedGrid').replaceChildren(grid);
+  $('generatedGrid').scrollTop=0;
+  pager('generatedPager',generatedPage,generatedSize,data.total,(p,size)=>{
+    generatedPage=p;generatedSize=size;return renderGenerated();
+  });
+}
 async function renderChecks() {
   if (!settlement) return;
   const pending = ['checking','failed','interrupted'].includes(settlement.phase);
@@ -342,7 +413,7 @@ async function renderChecks() {
   $('run').value = run || settlement.current_task_id;
   await renderCheckView();
 }
-async function renderCheckView() {
+async function renderCheckView(paging=false) {
   clearTimeout(checkSearchTimer);
   if(!settlement?.current_task_id) return;
   const request=++serial;
@@ -351,7 +422,7 @@ async function renderCheckView() {
   const params=new URLSearchParams({
     run:run||settlement.current_task_id, search:subjectView?$('checkSearch').value:'',
     subject_type:$('checkType').value, differences_only:subjectView,
-    offset:subjectView?checkPage*pageSize:0, limit:pageSize, column:subjectView?column:'', compact:true
+    offset:subjectView?checkPage*checkSize:0, limit:subjectView?checkSize:10, column:subjectView?column:'', compact:true
   });
   const path=base()+'/checks/'+view+'?'+params;
   document.querySelectorAll('[data-view]').forEach(b=>b.setAttribute('aria-selected',String(b.dataset.view===view)));
@@ -363,7 +434,8 @@ async function renderCheckView() {
   $('fieldTools').hidden=view!=='fields';
   $('checkPager').hidden=!subjectView;
   $('error').hidden=true;
-  if(!checkRequests.has(path)) $('checkGrid').replaceChildren(el('p','正在加载核对结果…','muted'));
+  // Keep the wide matrix in place while paging so the current columns stay in view.
+  if(!paging&&!checkRequests.has(path)) $('checkGrid').replaceChildren(el('p','正在加载核对结果…','muted'));
   $('checkGrid').setAttribute('aria-busy','true');
   let data,limits;
   try {
@@ -407,7 +479,12 @@ async function renderCheckView() {
   $('checkGrid').replaceChildren(grid);
   $('checkGrid').removeAttribute('aria-busy');
   $('checkPager').hidden=view!=='subjects';
-  if (view==='subjects') pager('checkPager',checkPage,data.total,p=>{checkPage=p;return renderCheckView();},'个不一致主体');
+  if (view==='subjects') {
+    $('checkGrid').scrollTop=0;
+    pager('checkPager',checkPage,checkSize,data.total,(p,size)=>{
+      checkPage=p;checkSize=size;return renderCheckView(true);
+    },'个不一致主体');
+  }
 }
 async function drill(c){column=c;view='subjects';checkPage=0;await renderCheckView();}
 function checkContext(data) {
@@ -475,12 +552,6 @@ function renderDone() {
     return record;
   }));
   $('doneDownload').href='/api/settlements/'+settlement.id+'/exports/checks?run='+encodeURIComponent(a.task_id);
-  const previous=settlement.approvals.filter(x=>x.task_id!==a.task_id);
-  if (previous.length) {
-    const history=el('details',null,'approval-history'); history.append(el('summary','查看历史审批记录（'+previous.length+' 轮）'));
-    for (const old of previous) history.append(el('p',Object.entries(old.decisions).map(([k,v])=>k+' '+v).join('；')+' · '+time(old.created_at)),link('下载历史审批记录','approvals',old.task_id));
-    $('doneRecords').append(history);
-  }
 }
 bind('prepare',async e=>{e.preventDefault();$('generate').disabled=true;try{const form=new FormData();form.append('month',$('month').value);form.append('load',$('load').files[0]);form.append('conditions',JSON.stringify({annual_reference_price:$('annual').value,monthly_reference_price:$('monthly').value}));const data=await api('/settlements',{method:'POST',body:form});await select(data.settlement_id);await history();}finally{if(!settlement)$('generate').disabled=false;}},'submit');
 bind('reportForm',async e=>{e.preventDefault();const owner=settlement.id;$('checkButton').disabled=true;try{const form=new FormData();form.append('report',$('report').files[0]);await api(base()+'/reports',{method:'POST',body:form});if(settlement?.id!==owner)return;run='';await select(owner);}finally{$('checkButton').disabled=settlement?.phase==='checking';}},'submit');

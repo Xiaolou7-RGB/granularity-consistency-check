@@ -86,6 +86,59 @@ def upload_check(client,sid,report):
     return response.json()['task_id']
 
 
+def check_report_rows(book, decisions, machine):
+    details = book['逐项明细'].values
+    headers = next(details)
+    assert not {'证据', '机器结论'}.intersection(headers)
+    assert headers[9] == '核验结论' and headers[-2:] == ('取数方式', '类型审批')
+    assert headers[10:-2] in ((), ('原因',))
+    assert headers[4:7] == ('列', '字段名', '原值')
+    field_names = {r[0]: r[1] for r in book['逐字段'].iter_rows(min_row=2, values_only=True)}
+    assert len(field_names) == 72 and book['逐项明细']['F2'].alignment.wrap_text
+    rows = [dict(zip(headers, row, strict=True)) for row in details]
+    assert len(rows) == len(machine) and '不一致' in machine.values()
+    for r in rows:
+        assert r['字段名'] and r['字段名'] == field_names[r['列']]
+        choice = decisions.get(r['类型'], '待审批')
+        assert r['类型审批'] == choice
+        assert r['核验结论'] == ('一致' if choice == '通过' else machine[r['位置']])
+    for code, _, _, _, same, different in book['逐主体'].iter_rows(min_row=2, values_only=True):
+        results = [r['核验结论'] for r in rows if r['编码'] == code]
+        assert (same, different) == (results.count('一致'), results.count('不一致'))
+    for title in ('合计数', '逐字段'):
+        for row in book[title].iter_rows(min_row=2, values_only=True):
+            assert row[10] == len({r['编码'] for r in rows if r['列'] == row[0] and r['核验结论'] == '不一致'})
+    return [(r['位置'], r['原值'], r['核算值'], r['差额（原值−核算值）']) for r in rows]
+
+
+def machine_results(client, prefix, tid):
+    subjects = client.get(prefix+'/checks/subjects?run='+tid).json()['items']
+    return {f"{r['sheet']}!{r['column']}{r['row']}": r['display_status']
+            for subject in subjects for r in subject['results']}
+
+
+def test_check_report_omits_only_empty_reason_column(flow):
+    client, create, engine, _ = flow
+    sid, report = create()
+    tid = upload_check(client, sid, report)
+    for reason in ('   ', '缺少必要输入'):
+        with Session(engine) as session, session.begin():
+            records = session.scalars(select(Result).where(Result.task_id == tid)).all()
+            for record in records:
+                record.reason = ''
+            records[-1].reason = reason
+        book = load_workbook(BytesIO(client.get(f'/api/settlements/{sid}/exports/checks').content))
+        headers, *rows = book['逐项明细'].values
+        assert headers[-2:] == ('取数方式', '类型审批')
+        assert all(row[-1] == '待审批' for row in rows)
+        if reason.strip():
+            assert headers[10:-2] == ('原因',)
+            assert [row[10] for row in rows if row[10]] == [reason]
+        else:
+            assert headers[10:-2] == ()
+        book.close()
+
+
 @pytest.mark.parametrize('decision',['通过','不通过'])
 def test_full_workflow_and_exports_keep_machine_facts(flow,decision):
     client,create,engine,tmp=flow;sid,report=create();prefix=f'/api/settlements/{sid}'
@@ -112,6 +165,10 @@ def test_full_workflow_and_exports_keep_machine_facts(flow,decision):
     assert len(fields)==72 and all(r['guidance']['formula'] and r['guidance']['description'] for r in fields)
     assert next(r for r in fields if r['column']=='BP')['guidance']['role']=='relation'
     assert next(r for r in fields if r['column']=='H')['guidance']['role']=='inherited'
+    pending = load_workbook(BytesIO(client.get(prefix+'/exports/checks').content))
+    machine = machine_results(client, prefix, tid)
+    original_values = check_report_rows(pending, {}, machine)
+    pending.close()
     scope=client.get(prefix+'/type-approvals').json();assert not scope['issues'],scope
     payload=dict(task_id=tid,snapshot=scope['snapshot'],request_id=str(uuid4()),decisions={'批发用户':'通过','售电公司':decision})
     partial={**payload,'decisions':{'批发用户':'通过'}}
@@ -131,6 +188,7 @@ def test_full_workflow_and_exports_keep_machine_facts(flow,decision):
         exported=client.get(prefix+'/exports/'+kind);assert exported.status_code==200,exported.text[:100]
         wb=load_workbook(BytesIO(exported.content))
         if kind=='generated': assert wb['单负荷生成报表']['H2'].value is None and wb['单负荷生成报表']['B2'].value=='001'
+        if kind=='checks': assert check_report_rows(wb, payload['decisions'], machine) == original_values
         wb.close()
     assert tid not in [t['id'] for t in client.get('/api/tasks').json()]
 
@@ -146,6 +204,10 @@ def test_single_type_new_round_and_stale_approvals(flow):
     assert client.post(prefix+'/type-approvals',json=payload).status_code==409
     assert client.get(prefix+'/type-approvals').json()['approval'] is None
     assert client.get(prefix+'/type-approvals?run='+tid).json()['approval']['decisions']=={'批发用户':'通过'}
+    for task_id, decisions in [(tid, payload['decisions']), (tid2, {})]:
+        book = load_workbook(BytesIO(client.get(prefix+'/exports/checks?run='+task_id).content))
+        check_report_rows(book, decisions, machine_results(client, prefix, task_id))
+        book.close()
     assert client.get(f'/api/tasks/{tid}/export/final').status_code==409
 
 
@@ -232,6 +294,44 @@ def test_new_display_preserves_per_cell_precision(flow):
     assert h['display']=={'reported':'7.00','calculated':'7.00','difference':'0.00'}
 
 
+def test_only_fields_apply_reasonable_limits_per_record(flow):
+    client, create, engine, tmp = flow
+    sid, report = create()
+    tid = upload_check(client, sid, report)
+    prefix = f'/api/settlements/{sid}/checks/'
+    with Session(engine) as session, session.begin():
+        for column, deltas in {'S': ('-0.005', '0.01'), 'U': ('0.033', '-0.05001'),
+                               'N': ('0.0001', '-0.00010001'), 'AL': ('20', '-20'),
+                               'W': ('10', '-9'), 'AD': ('0.01', '0.01'),
+                               'BR': ('0.15', None), 'BO': ('0.01', '-0.01')}.items():
+            records = session.scalars(select(Result).where(
+                Result.task_id == tid, Result.column == column).order_by(Result.row)).all()
+            for r, delta in zip(records, deltas, strict=True):
+                r.status = '存在差异'
+                r.reported = delta or '1'
+                r.calculated = '0' if delta else None
+                r.difference = D(delta) if delta else None
+                r.evidence = {'difference_text': delta or '0.01', 'comparison_unavailable': delta is None}
+
+    fields = {r['column']: r for r in client.get(prefix+'fields').json()['items']}
+    for col, count in {'S': 0, 'U': 1, 'N': 1, 'AL': 0, 'W': 0, 'AD': 0, 'BR': 1, 'BO': 2}.items():
+        row = fields[col]
+        assert (row['consistent'], row['inconsistent'], row['different_subjects']) == (2-count, count, count)
+    assert fields['S']['max_absolute_difference'] == '0.01'
+    assert '含边界' in fields['S']['guidance']['comparison']
+    filtered = client.get(prefix+'fields', params={'subject_type':'批发用户', 'field_search':'U'})
+    assert filtered.json()['items'][0]['consistent'] == 1
+    filtered = client.get(prefix+'fields', params={'subject_type':'批发用户', 'field_search':'AL'})
+    assert filtered.json()['items'][0]['inconsistent'] == 1  # nonzero total
+    with Session(engine) as session:
+        exported = service.views(session, service.get(session, sid))['fields']
+    assert next(r for r in exported if r['column'] == 'S')['inconsistent'] == 2
+    totals = client.get(prefix+'totals').json()['items']
+    assert next(r for r in totals if r['column'] == 'W')['different_subjects'] == 2
+    subject_columns = client.get(prefix+'subjects').json()['columns']
+    assert next(r for r in subject_columns if r['column'] == 'S')['inconsistent'] == 2
+
+
 def test_field_search_narrows_totals_fields_and_subject_columns(flow):
     client,create,engine,tmp=flow;sid,report=create(('批发用户',))
     upload_check(client,sid,report);prefix=f'/api/settlements/{sid}/checks'
@@ -305,6 +405,12 @@ def test_check_view_projection_matches_full_export_and_drill_scope(flow):
         full=service.views(session,service.get(session,sid))
     for view in ('totals','fields','subjects'):
         response=client.get(prefix+'/'+view).json()
+        if view == 'fields':
+            # This fixture has no differences inside a limit. Only the page's rule text changes.
+            for row, original in zip(response['items'], full[view], strict=True):
+                if row['guidance']['comparison'] != original['guidance']['comparison']:
+                    assert '合理差异上限' in row['guidance']['comparison']
+                    row['guidance']['comparison'] = original['guidance']['comparison']
         assert response['items']==full[view]
         assert response['field_total']==72
     # Drilling a column filters subjects before pagination; columns still describe

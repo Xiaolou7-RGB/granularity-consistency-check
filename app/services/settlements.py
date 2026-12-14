@@ -25,6 +25,7 @@ from app.storage.models import Settlement, GeneratedSubject, SettlementRun, Type
 TYPES = ('批发用户', '售电公司')
 TOTAL_COLUMNS = 'G I J K O Q W AJ AK AL AM AN AH BO AD AE AF AG'.split()
 MARKET = set('L M AD AE AF AG'.split())
+FIELD_LIMITS = Path(__file__).resolve().parents[1] / 'static' / 'field-limits.json'
 
 
 class Conflict(ValueError): pass
@@ -376,6 +377,38 @@ def aggregate(rule, results, subject_count):
             methods=sorted(methods), result_ids=refs)
 
 
+def apply_field_limit(data, records, label):
+    """Only the fields tab relaxes saved numeric differences, one record at a time."""
+    # Match the whole label so a market total or an example is never used per household.
+    match = re.fullmatch(r'(?:单值\s*)?±?(\d+(?:\.\d+)?)(?:\s*元(?:/户|/MWh)?)?', label)
+    combined = re.fullmatch(r'单户\s*≤(\d+(?:\.\d+)?)\s*元，合计=0', label)
+    if combined:
+        if number(data['difference']) != 0:
+            return
+        match = combined
+    if not match:
+        return
+    limit = Decimal(match[1])
+    different = set()
+    inconsistent = 0
+    for result in records:
+        if display_status(result.status) == '一致':
+            continue
+        ev = result.evidence
+        delta = number(ev.get('difference_text', result.difference))
+        if (result.status == '存在差异' and not ev.get('comparison_unavailable')
+                and not ev.get('not_checked') and delta is not None and delta.copy_abs() <= limit):
+            continue
+        inconsistent += 1
+        different.add((result.sheet, result.row))
+    data.update(consistent=len(records) - inconsistent, inconsistent=inconsistent,
+                different_subjects=len(different))
+    data['guidance']['comparison'] = (
+        '逐字段按本轮保存的差额判定，绝对差不超过合理差异上限（含边界）计为一致。'
+        + ('同时要求合计差额为 0。' if combined else '')
+        + '无法比较的记录保留原判定。')
+
+
 def field_match(rule, query):
     """Match a field by its full name, exact column letter or ordinal number."""
     text = (query or '').strip().lower()
@@ -397,6 +430,7 @@ def subject_sets(session,item,task):
 def views(session, item, run=None, subject_type='', search='', differences_only=False, field_search='',
           *, view=None, offset=0, limit=10, column='', compact=False):
     cache_key = None
+    limits = FIELD_LIMITS.read_bytes() if view == 'fields' else None
     if view in ('totals','fields') and not search and not differences_only and not field_search and not column:
         task, relation = checked(session,item,run,header_only=True)
         directory = settings.data_dir / task.id
@@ -404,6 +438,7 @@ def views(session, item, run=None, subject_type='', search='', differences_only=
         diag = directory/'diagnostics.json'
         cache_key = (session.get_bind(), item.id, task.id, task.month, relation.number, view, subject_type,
                      sha256(rules).digest(), sha256(diag.read_bytes()).digest() if diag.exists() else None,
+                     sha256(limits).digest() if limits else None,
                      read_cache.signature(session,task.id,TOTAL_COLUMNS if view=='totals' else None))
         saved = read_cache.lookup(cache_key)
         if saved is not None:
@@ -423,6 +458,7 @@ def views(session, item, run=None, subject_type='', search='', differences_only=
     snapshot = json.loads((settings.data_dir / task.id / 'rules.json').read_text(encoding='utf-8'))
     rules = snapshot['rules']
     field_total = len(rules)
+    field_limits = json.loads(limits)['fields'] if limits else {}
     if view == 'totals': rules = [r for r in rules if r['column'] in TOTAL_COLUMNS]
     fields = []
     for rule in rules:
@@ -439,6 +475,8 @@ def views(session, item, run=None, subject_type='', search='', differences_only=
                                          or (r.evidence.get('blank_report') and not report_blank_as_zero(r,rule['column']))) for r in records))
         zero_ids={r.id for r in records if report_blank_as_zero(r,rule['column'])}
         data.update(ordinal=int(rule['id'][1:]), guidance=guidance(rule,snapshot,records,blank_as_zero_ids=zero_ids))
+        if rule['column'] in field_limits:
+            apply_field_limit(data, records, field_limits[rule['column']]['limit'])
         fields.append(data)
     # The field search narrows every view: totals and field rows are filtered
     # directly, while subject columns keep only the matched fields.

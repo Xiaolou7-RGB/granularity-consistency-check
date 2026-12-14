@@ -1,4 +1,5 @@
 """Exports have distinct names and preserve stored numeric strings and blanks."""
+from collections import Counter
 from uuid import uuid4
 import json
 from openpyxl import Workbook
@@ -8,6 +9,7 @@ from app.config import settings
 from app.storage.models import GeneratedSubject, TypeApproval
 from app.services import settlements as service
 from app.services.exporter import append_text, excel_number
+from app.services.result_status import final_status
 
 
 def sheet(wb, name, headers, rows):
@@ -19,6 +21,36 @@ def sheet(wb, name, headers, rows):
     for column in ws.columns:
         ws.column_dimensions[column[0].column_letter].width = min(60, max(18, len(str(column[0].value))*2))
     return ws
+
+
+def check_report_data(session, item, run):
+    """Apply only the selected round's approvals to this export's private view."""
+    data = service.views(session, item, run)
+    approval = session.get(TypeApproval, data['task_id'])
+    decisions = {}
+    pending = '待审批'
+    if approval:
+        scope = service.approval_scope(session, item, data['task_id'])
+        if scope['snapshot'] == approval.snapshot and not scope['issues']:
+            decisions = approval.decisions
+        else:
+            pending = '审批快照已失效'
+
+    different = Counter()
+    for subject in data['subjects']:
+        decision = decisions.get(subject['subject_type'])
+        subject['approval'] = decision or pending
+        # A rejected category does not turn its matching cells into differences.
+        accepted = decision if decision == '通过' else None
+        for result in subject['results']:
+            result['conclusion'] = final_status(result['status'], accepted)
+        mismatches = [r for r in subject['results'] if r['conclusion'] == '不一致']
+        subject['inconsistent'] = len(mismatches)
+        subject['consistent'] = len(subject['results']) - len(mismatches)
+        different.update({r['column'] for r in mismatches})
+    for field in data['fields'] + data['totals']:
+        field['different_subjects'] = different[field['column']]
+    return data
 
 
 def export(session, item, kind, run=None, *, output=None):
@@ -42,14 +74,34 @@ def export(session, item, kind, run=None, *, output=None):
         ws.freeze_panes = 'D2'; ws.auto_filter.ref = ws.dimensions
         label = '单负荷生成报表'
     elif kind == 'checks':
-        data = service.views(session, item, run)
+        data = check_report_data(session, item, run)
         for title, records in [('合计数', data['totals']), ('逐字段', data['fields'])]:
             sheet(wb, title, ['列','指标','单位','聚合方式','原值','核算值','差额（原值−核算值）','汇总结论','主体数','可比主体','不一致主体','最大绝对差','完整性说明','取数方式'],
                   ([r['column'],r['name'],r['unit'],r['aggregation'],r['reported'],r['calculated'],r['difference'],r['conclusion'],r['subjects'],r['comparable_subjects'],r['different_subjects'],r['max_absolute_difference'],r['reason'],'、'.join(r['methods'])] for r in records))
         sheet(wb, '逐主体', ['编码','名称','类型','原表行','一致项','不一致项'],
               ([s['code'],s['name'],s['subject_type'],s['row'],s['consistent'],s['inconsistent']] for s in data['subjects']))
-        sheet(wb, '逐项明细', ['编码','主体','类型','位置','列','原值','核算值','差额（原值−核算值）','机器结论','原因','取数方式','证据'],
-              ([s['code'],s['name'],s['subject_type'],f"{r['sheet']}!{r['column']}{r['row']}",r['column'],r['reported'],r['calculated'],r['difference'],r['display_status'],r['reason'],r['verification_method'],json.dumps(r['evidence'],ensure_ascii=False)] for s in data['subjects'] for r in s['results']))
+        field_names = {field['column']: field['name'] for field in data['fields']}
+        show_reason = any((r['reason'] or '').strip() for s in data['subjects'] for r in s['results'])
+        headers = ['编码','主体','类型','位置','列','字段名','原值','核算值','差额（原值−核算值）','核验结论']
+        if show_reason:
+            headers.append('原因')
+        headers.extend(['取数方式','类型审批'])
+
+        def detail_rows():
+            for s in data['subjects']:
+                for r in s['results']:
+                    row = [s['code'],s['name'],s['subject_type'],f"{r['sheet']}!{r['column']}{r['row']}",
+                           r['column'],field_names[r['column']],r['reported'],r['calculated'],r['difference'],r['conclusion']]
+                    if show_reason:
+                        row.append(r['reason'])
+                    row.extend([r['verification_method'],s['approval']])
+                    yield row
+
+        details = sheet(wb, '逐项明细', headers, detail_rows())
+        details.column_dimensions['F'].width = 36
+        field_style = Alignment(wrap_text=True, vertical='center')
+        for cell in details['F'][1:]:
+            cell.alignment = field_style
         sheet(wb, '版本与范围', ['月份','轮次','核对任务','范围','仅报表主体','仅负荷主体'],
               [[month,data['run'],data['task_id'],'全任务','、'.join(data['subject_sets']['report_only']),'、'.join(data['subject_sets']['load_only'])]])
         label = f"核对报告_第{data['run']}轮"
